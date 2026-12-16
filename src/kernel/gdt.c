@@ -1,8 +1,8 @@
 // gdt.c
-#include "acpi.h"
+#include "acpi/acpi.h"
 #include "gdt.h"
-#include "heap.h"
-#include "smp.h"
+#include "mm/heap.h"
+#include "sched/smp.h"
 #include "string.h"
 #include <stdint.h>
 

@@ -1,7 +1,7 @@
 #include "bt_core.h"
 #include "../../kernel/types.h"
 #include "../../kernel/string.h"
-#include "../timer.h"
+#include "../bus/timer.h"
 
 extern void print_serial(const char *s);
 extern void k_itoa(int val, char *buf);

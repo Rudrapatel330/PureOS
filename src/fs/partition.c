@@ -1,5 +1,5 @@
 #include "partition.h"
-#include "../drivers/disk.h"
+#include "../drivers/storage/disk.h"
 #include "../kernel/string.h"
 
 extern void print_serial(const char *);

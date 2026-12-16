@@ -1,8 +1,8 @@
 #include "sysmenu.h"
 #include "font.h"
-#include "../drivers/vga.h"
-#include "../kernel/anim.h"
-#include "../kernel/screen.h"
+#include "../drivers/video/vga.h"
+#include "../kernel/wm/anim.h"
+#include "../kernel/wm/screen.h"
 #include "../kernel/string.h"
 
 #define PANEL_W 400

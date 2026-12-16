@@ -8,7 +8,7 @@
 #define NAN (__builtin_nan(""))
 #endif
 #include "../../lib/quickjs/quickjs.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 #include <time.h>
 #include <stdint.h>

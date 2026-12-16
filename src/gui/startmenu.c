@@ -1,12 +1,12 @@
 #include "startmenu.h"
 #include "font.h"
-#include "../drivers/vga.h"
-#include "../kernel/anim.h"
-#include "../kernel/window.h"
+#include "../drivers/video/vga.h"
+#include "../kernel/wm/anim.h"
+#include "../kernel/wm/window.h"
 #include "../fs/fs.h"
-#include "../kernel/image.h"
-#include "../kernel/heap.h"
-#include "../kernel/screen.h"
+#include "../kernel/wm/image.h"
+#include "../kernel/mm/heap.h"
+#include "../kernel/wm/screen.h"
 #include "../kernel/string.h"
 
 // --- CARD GEOMETRY (PART OF THE DESKTOP, NOT A DESKTOP) ---

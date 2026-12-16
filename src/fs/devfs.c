@@ -1,8 +1,8 @@
 #include "devfs.h"
-#include "../kernel/heap.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/random.h"
 #include "../kernel/string.h"
-#include "../drivers/camera.h"
+#include "../drivers/video/camera.h"
 
 static vfs_dentry_t *devfs_root = 0;
 static vfs_dentry_t *devfs_nodes[4]; // null, zero, random, video0

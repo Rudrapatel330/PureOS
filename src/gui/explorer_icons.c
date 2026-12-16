@@ -1,5 +1,5 @@
 #include "explorer_icons.h"
-#include "../kernel/window.h"
+#include "../kernel/wm/window.h"
 
 // Alpha-blended ARGB drawing
 void draw_bitmap_argb(window_t *win, int x, int y, int w, int h, const uint32_t *data) {

@@ -1,8 +1,8 @@
 #include "vfs.h"
-#include "../drivers/ports.h"
-#include "../kernel/heap.h"
+#include "../drivers/bus/ports.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
-#include "../kernel/task.h"
+#include "../kernel/sched/task.h"
 
 extern void print_serial(const char *);
 

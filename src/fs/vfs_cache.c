@@ -8,7 +8,7 @@
 // Eviction: Fast sampled-clock LRU to avoid scanning 4,096 entries on miss.
 
 #include "vfs_cache.h"
-#include "../drivers/disk.h"
+#include "../drivers/storage/disk.h"
 #include "../kernel/string.h"
 
 extern void print_serial(const char *str);

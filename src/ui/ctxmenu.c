@@ -1,6 +1,6 @@
 #include "../ui/ctxmenu.h"
-#include "../drivers/vga.h"
-#include "../kernel/screen.h"
+#include "../drivers/video/vga.h"
+#include "../kernel/wm/screen.h"
 
 extern void compositor_invalidate_rect(int x, int y, int w, int h);
 

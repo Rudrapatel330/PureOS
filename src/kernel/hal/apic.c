@@ -1,8 +1,8 @@
 #include "apic.h"
-#include "../../drivers/ports.h"
+#include "../../drivers/bus/ports.h"
 #include "acpi.h"
 #include "ioapic_rust.h"
-#include "../bootlog.h"
+#include "../diag/bootlog.h"
 
 extern void print_serial(const char *);
 

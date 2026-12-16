@@ -1,12 +1,12 @@
 // isr.c - Full Implementation with Debug
 #include "isr.h"
-#include "../drivers/ports.h"
-#include "../drivers/vga.h"
-#include "debug.h"
+#include "../drivers/bus/ports.h"
+#include "../drivers/video/vga.h"
+#include "diag/debug.h"
 #include "hal/hal.h"
 #include "idt.h"
 #include "string.h"
-#include "task.h"
+#include "sched/task.h"
 
 isr_t interrupt_handlers[256];
 
@@ -94,7 +94,7 @@ void isr_install() {
   idt_set_gate(128, (uint64_t)isr128, 0x08, 0xEE);
 }
 
-#include "paging.h"
+#include "mm/paging.h"
 
 static const char *exception_names[] = {
     "Divide by Zero",

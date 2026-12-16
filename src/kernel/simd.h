@@ -1,7 +1,7 @@
 #ifndef SIMD_H
 #define SIMD_H
 
-#include "window.h"
+#include "wm/window.h"
 #include <stddef.h>
 #include <stdint.h>
 

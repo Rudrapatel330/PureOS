@@ -1,6 +1,6 @@
 // js.c - PureJS Bytecode Compiler and Virtual Machine
 #include "js.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 #include "dom.h"
 

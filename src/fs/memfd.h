@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "../kernel/spinlock.h"
+#include "../kernel/sched/spinlock.h"
 #include "vfs.h"
 
 // Flags for memfd_create

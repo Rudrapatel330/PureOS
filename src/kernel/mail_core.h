@@ -2,7 +2,7 @@
 #define MAIL_CORE_H
 
 #include "../apps/mail/mail_types.h"
-#include "../net/net.h"
+#include "../net/core/net.h"
 #include <stdint.h>
 
 

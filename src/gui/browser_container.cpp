@@ -2,7 +2,7 @@
 #include "../lib/litehtml/include/litehtml/render_item.h"
 extern "C" {
     #include <cairo.h>
-    #include "../kernel/window.h"
+    #include "../kernel/wm/window.h"
     #include "ttf_font.h"
     #include <stdio.h>
 

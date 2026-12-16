@@ -1,6 +1,6 @@
 // css.c - PureBrowser CSS parser and Object Model
 #include "css.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 
 extern void print_serial(const char *);

@@ -1,8 +1,8 @@
 // memfd.c - Linux-compatible page-backed anonymous SHM file (memfd_create) for 1OS
 #include "memfd.h"
-#include "../kernel/heap.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
-#include "../kernel/task.h"
+#include "../kernel/sched/task.h"
 #include "../kernel/hal/paging.h"
 
 extern int is_user_range(const void *addr, size_t len);

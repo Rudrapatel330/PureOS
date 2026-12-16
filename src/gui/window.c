@@ -1,11 +1,11 @@
 #include "window.h"
-#include "../drivers/font.h"
-#include "../drivers/mouse.h"
-#include "../drivers/rtc.h"
-#include "../drivers/vga.h"
+#include "../drivers/video/font.h"
+#include "../drivers/input/mouse.h"
+#include "../drivers/bus/rtc.h"
+#include "../drivers/video/vga.h"
 #include "../fs/fat12.h"
-#include "../kernel/animation.h"
-#include "../kernel/heap.h"
+#include "../kernel/wm/animation.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
 #include "animation.c"   // Include ThorVG-inspired Animation Engine
 #include "editor_plus.c" // Include Enhanced Editor

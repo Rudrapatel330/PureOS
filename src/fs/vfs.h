@@ -1,7 +1,7 @@
 #ifndef VFS_H
 #define VFS_H
 
-#include "../kernel/spinlock.h"
+#include "../kernel/sched/spinlock.h"
 #include "../kernel/types.h"
 #include <stddef.h>
 

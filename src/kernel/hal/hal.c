@@ -1,5 +1,5 @@
 #include "hal.h"
-#include "../smp.h"
+#include "../sched/smp.h"
 #include "acpi.h"
 #include "apic.h"
 #include "cpu.h"

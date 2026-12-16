@@ -1,7 +1,7 @@
 // js.c - Duktape Bridge for PureBrowser (Enhanced DOM Support)
 #include "js.h"
 #include "duktape.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 #include "dom.h"
 #include <time.h>

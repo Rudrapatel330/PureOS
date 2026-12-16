@@ -1,7 +1,7 @@
 #include "mtp.h"
 #include "../../fs/vfs.h"
 #include "../../kernel/string.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 
 extern void print_serial(const char *);
 extern void k_itoa(int n, char *s);

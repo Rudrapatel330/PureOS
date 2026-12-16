@@ -1,6 +1,6 @@
 // layout.c - PureBrowser Layout Engine
 #include "layout.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 #include "../../gui/ttf_font.h"
 

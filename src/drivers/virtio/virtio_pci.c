@@ -1,6 +1,6 @@
 #include "virtio_pci.h"
 #include "virtio_gpu.h"
-#include "../pci.h"
+#include "../bus/pci.h"
 
 extern void print_serial(const char *str);
 extern void k_itoa_hex(uint32_t value, char *str);

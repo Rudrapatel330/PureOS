@@ -2,7 +2,7 @@
 #define HUDMENU_H
 
 #include <stdint.h>
-#include "../kernel/window.h" // for rect_t
+#include "../kernel/wm/window.h" // for rect_t
 
 #define HUD_MODE_LIST 0
 #define HUD_MODE_MINIMIZE 1

@@ -1,8 +1,8 @@
 #include "fat12.h"
-#include "../drivers/disk.h"
-#include "../drivers/ports.h" // For print_serial
-#include "../kernel/heap.h"
-#include "../kernel/memory.h"
+#include "../drivers/storage/disk.h"
+#include "../drivers/bus/ports.h" // For print_serial
+#include "../kernel/mm/heap.h"
+#include "../kernel/mm/memory.h"
 #include "../kernel/string.h"
 #include "fs.h"
 #include <stdint.h>

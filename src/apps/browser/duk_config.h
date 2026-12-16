@@ -84,7 +84,7 @@
 // Disable some complex features to ensure compilation
 #define DUK_USE_SIGNAL_MANAGEMENT
 #define DUK_F_NO_STDINT_H
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 #include <stdint.h>
 

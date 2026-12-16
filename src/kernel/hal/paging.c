@@ -1,21 +1,21 @@
 // paging.c - 64-bit
 #include "paging.h"
 #include "tlb.h"
-#include "../../drivers/ports.h"
+#include "../../drivers/bus/ports.h"
 #include "../../boot/boot_info.h"
-#include "../heap.h"
+#include "../mm/heap.h"
 #include "../string.h"
-#include "../syscall.h"
-#include "../task.h"
-#include "../vm.h"
-#include "../crash.h"
+#include "../sched/syscall.h"
+#include "../sched/task.h"
+#include "../mm/vm.h"
+#include "../diag/crash.h"
 #include "isr.h"
 #include "cpu.h"
-#include "../buddy.h"
-#include "../early_memblock.h"
+#include "../mm/buddy.h"
+#include "../mm/early_memblock.h"
 
-#include "../memmap.h"
-#include "../spinlock.h"
+#include "../mm/memmap.h"
+#include "../sched/spinlock.h"
 
 extern void print_serial(const char *);
 

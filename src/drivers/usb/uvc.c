@@ -1,7 +1,7 @@
 #include "uvc.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
-#include "../camera.h"
+#include "../video/camera.h"
 
 extern void print_serial(const char *str);
 extern void k_itoa(int n, char *s);

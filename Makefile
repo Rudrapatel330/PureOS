@@ -4,7 +4,7 @@ LD = .\tools\bin\x86_64-elf-ld.exe
 NASM = D:\nasm\nasm.exe
 
 CFLAGS = -ffreestanding -mno-red-zone -mno-mmx -O2 -Wall -Wextra -mcmodel=large \
-         -Iinclude -Isrc/kernel -Isrc/kernel/hal -Isrc/gui -Isrc/drivers -Isrc/fs -Isrc/apps -Isrc/net
+         -Iinclude -Isrc/kernel -Isrc/kernel/mm -Isrc/kernel/sched -Isrc/kernel/wm -Isrc/kernel/diag -Isrc/kernel/acpi -Isrc/kernel/mm -Isrc/kernel/sched -Isrc/kernel/wm -Isrc/kernel/diag -Isrc/kernel/acpi -Isrc/kernel/hal -Isrc/gui -Isrc/drivers -Isrc/drivers/input -Isrc/drivers/video -Isrc/drivers/storage -Isrc/drivers/net -Isrc/drivers/sound -Isrc/drivers/bus -Isrc/drivers/input -Isrc/drivers/video -Isrc/drivers/storage -Isrc/drivers/net -Isrc/drivers/sound -Isrc/drivers/bus -Isrc/fs -Isrc/apps -Isrc/apps/system -Isrc/apps/media -Isrc/apps/productivity -Isrc/apps/games -Isrc/apps/tests -Isrc/apps/system -Isrc/apps/media -Isrc/apps/productivity -Isrc/apps/games -Isrc/apps/tests -Isrc/net -Isrc/net/core -Isrc/net/protocols -Isrc/net/security -Isrc/net/core -Isrc/net/protocols -Isrc/net/security
 
 LDFLAGS = -T linker.ld
 
@@ -24,51 +24,51 @@ KERNEL_C_SOURCES = src/kernel/kernel.c \
                    src/kernel/hal/pic.c \
                    src/kernel/hal/paging.c \
                    src/kernel/hal/gfx_device.c \
-                   src/kernel/vm.c \
-                   src/kernel/mem.c \
+                   src/kernel/mm/vm.c \
+                   src/kernel/mm/mem.c \
                    src/kernel/string.c \
-                   src/kernel/profiler.c \
+                   src/kernel/diag/profiler.c \
                    src/kernel/simd.c \
-                   src/kernel/gfx_2d.c \
-                   src/kernel/gfx_2d_test.c \
-                   src/kernel/task.c \
-                   src/kernel/hang.c \
-                   src/kernel/syscall.c \
-                   src/kernel/tests.c \
-                   src/kernel/panic.c \
-                   src/kernel/debug.c \
-                   src/kernel/screenshot_core.c \
-                   src/drivers/bga.c \
-                   src/drivers/vmsvga.c \
-                   src/drivers/svga3d.c \
-                   src/drivers/vmsvga3d.c \
-                   src/drivers/keyboard.c \
-                   src/drivers/mouse.c \
-                   src/drivers/timer.c \
-                   src/drivers/pci.c \
+                   src/kernel/wm/gfx_2d.c \
+                   src/kernel/wm/gfx_2d_test.c \
+                   src/kernel/sched/task.c \
+                   src/kernel/diag/hang.c \
+                   src/kernel/sched/syscall.c \
+                   src/kernel/diag/tests.c \
+                   src/kernel/diag/panic.c \
+                   src/kernel/diag/debug.c \
+                   src/kernel/wm/screenshot_core.c \
+                   src/drivers/video/bga.c \
+                   src/drivers/video/vmsvga.c \
+                   src/drivers/video/svga3d.c \
+                   src/drivers/video/vmsvga3d.c \
+                   src/drivers/input/keyboard.c \
+                   src/drivers/input/mouse.c \
+                   src/drivers/bus/timer.c \
+                   src/drivers/bus/pci.c \
                    src/fs/vfs.c \
                    src/fs/fat.c \
                    src/fs/ext2.c \
                    src/fs/page_cache.c \
-                   src/kernel/signal.c \
-                   src/kernel/desktop.c \
+                   src/kernel/sched/signal.c \
+                   src/kernel/wm/desktop.c \
                    src/kernel/apps.c \
-                   src/kernel/window.c \
-                   src/kernel/compositor.c \
+                   src/kernel/wm/window.c \
+                   src/kernel/wm/compositor.c \
                    src/kernel/config.c \
-                    src/kernel/anim.c \
-                    src/kernel/dragdrop.c \
+                    src/kernel/wm/anim.c \
+                    src/kernel/wm/dragdrop.c \
                     src/gui/taskbar.c \
                    src/gui/shellbar_color.c \
                    src/gui/startmenu.c \
                    src/gui/sysmenu.c \
-                   src/drivers/camera.c \
-                   src/apps/camera.c \
-                   src/apps/chat.c \
+                   src/drivers/video/camera.c \
+                   src/apps/media/camera.c \
+                   src/apps/productivity/chat.c \
                     src/drivers/usb/uvc.c \
                     src/drivers/usb/ohci.c \
-                    src/kernel/ipc.c \
-                    src/kernel/purewm.c \
+                    src/kernel/sched/ipc.c \
+                    src/kernel/wm/purewm.c \
                     src/kernel/hal/cpu_power.c
 
 KERNEL_ASM_OBJS = $(patsubst %.asm, build/%_asm.o, $(notdir $(KERNEL_ASM_SOURCES)))
@@ -140,13 +140,13 @@ build/libpure.o: src/lib/libpure.c
 build/ld-pureos.so: src/lib/ld_so.c $(USER_OBJS)
 	$(CC) $(USER_CFLAGS) -fPIC -shared -Wl,-T,src/lib/user.ld $< $(USER_OBJS) -o $@
 
-build/purebox.exe: src/apps/purebox.c $(USER_OBJS)
+build/purebox.exe: src/apps/tests/purebox.c $(USER_OBJS)
 	$(CC) $(USER_CFLAGS) $< $(USER_OBJS) $(USER_LDFLAGS) -o $@
 
-build/pkg.exe: src/apps/pkg.c $(USER_OBJS)
+build/pkg.exe: src/apps/system/pkg.c $(USER_OBJS)
 	$(CC) $(USER_CFLAGS) $< $(USER_OBJS) $(USER_LDFLAGS) -o $@
 
-build/wm_test.exe: src/apps/wm_test.c $(USER_OBJS)
+build/wm_test.exe: src/apps/tests/wm_test.c $(USER_OBJS)
 	$(CC) $(USER_CFLAGS) $< $(USER_OBJS) $(USER_LDFLAGS) -o $@
 
 clean:

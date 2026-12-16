@@ -1,10 +1,10 @@
 #include "vfs.h"
 #include "fs.h"
 #include "page_cache.h"
-#include "../kernel/heap.h"
-#include "../kernel/spinlock.h"
+#include "../kernel/mm/heap.h"
+#include "../kernel/sched/spinlock.h"
 #include "../kernel/string.h"
-#include "../kernel/task.h"
+#include "../kernel/sched/task.h"
 
 extern void print_serial(const char *);
 

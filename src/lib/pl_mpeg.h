@@ -145,7 +145,7 @@ See below for detailed the API documentation.
 #define PLM_NO_STDIO
 #define NULL ((void *)0)
 
-#include "../kernel/heap.h"
+#include "../kernel/mm/heap.h"
 #define PLM_MALLOC(sz) kmalloc(sz)
 #define PLM_FREE(ptr) kfree(ptr)
 #define PLM_REALLOC(ptr, sz) krealloc(ptr, sz)

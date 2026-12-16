@@ -1,7 +1,7 @@
 #ifndef TASKBAR_H
 #define TASKBAR_H
 
-#include "../kernel/window.h" // For rect_t
+#include "../kernel/wm/window.h" // For rect_t
 #include <stdint.h>
 
 #define MAX_DOCK_ICONS 32

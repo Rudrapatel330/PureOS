@@ -1,7 +1,7 @@
 #include "fat16.h"
-#include "../drivers/ata.h"
-#include "../drivers/vga.h"
-#include "../kernel/mem.h"
+#include "../drivers/storage/ata.h"
+#include "../drivers/video/vga.h"
+#include "../kernel/mm/mem.h"
 
 void fat16_init() {
     /* TODO: Read boot sector and populate BPB */

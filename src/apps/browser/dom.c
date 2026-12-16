@@ -1,6 +1,6 @@
 // dom.c - PureBrowser Document Object Model
 #include "dom.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 
 extern void print_serial(const char *);

@@ -1,7 +1,7 @@
-#include "../drivers/vga.h"
-#include "../kernel/mem.h"
+#include "../drivers/video/vga.h"
+#include "../kernel/mm/mem.h"
 #include "../kernel/string.h"
-#include "../kernel/window.h"
+#include "../kernel/wm/window.h"
 
 // Constants
 #define PAINT_TOOLBAR_H 40

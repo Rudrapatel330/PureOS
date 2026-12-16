@@ -2,7 +2,7 @@
 #define EXPLORER_ICONS_H
 
 #include <stdint.h>
-#include "../kernel/window.h"
+#include "../kernel/wm/window.h"
 
 // Drawn with winmgr_put_pixel alpha blending
 void draw_bitmap_argb(window_t *win, int x, int y, int w, int h, const uint32_t *data);

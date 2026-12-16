@@ -2,7 +2,7 @@
 #define _NOTIFICATION_H_
 
 #include <stdint.h>
-#include "../kernel/window.h"
+#include "../kernel/wm/window.h"
 
 // Public Notification API
 void notification_init(void);

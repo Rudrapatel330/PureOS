@@ -1,7 +1,7 @@
-#include "../kernel/heap.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
-#include "../kernel/task.h"
-#include "../kernel/window.h"
+#include "../kernel/sched/task.h"
+#include "../kernel/wm/window.h"
 
 extern int screen_width, screen_height;
 

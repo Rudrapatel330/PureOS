@@ -1,8 +1,8 @@
 #include "window.h"
-#include "../drivers/vga.h"
-#include "../drivers/font.h" 
-#include "../drivers/rtc.h"
-#include "../drivers/mouse.h"
+#include "../drivers/video/vga.h"
+#include "../drivers/video/font.h" 
+#include "../drivers/bus/rtc.h"
+#include "../drivers/input/mouse.h"
 #include "icons_data.h"
 
 // Colors

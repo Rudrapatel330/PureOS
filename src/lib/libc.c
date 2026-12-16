@@ -1,5 +1,5 @@
 #include "../kernel/string.h"
-#include "../kernel/syscall.h"
+#include "../kernel/sched/syscall.h"
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>

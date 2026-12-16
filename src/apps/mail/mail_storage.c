@@ -1,5 +1,5 @@
 #include "../../fs/fs.h"
-#include "../../kernel/heap.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/string.h"
 #include "mail.h"
 

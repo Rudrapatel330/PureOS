@@ -1,8 +1,8 @@
 #include "notification.h"
 #include "../kernel/string.h"
-#include "../kernel/gfx_2d.h"
+#include "../kernel/wm/gfx_2d.h"
 #include "font.h"
-#include "../drivers/speaker.h"
+#include "../drivers/sound/speaker.h"
 
 extern int screen_width, screen_height;
 extern int ui_dirty;

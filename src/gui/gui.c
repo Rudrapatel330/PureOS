@@ -1,5 +1,5 @@
 #include "gui.h"
-#include "../drivers/vbe.h"
+#include "../drivers/video/vbe.h"
 #include "font.h"
 
 extern u32* framebuffer;

@@ -1,5 +1,5 @@
 #include "editor.h"
-#include "../drivers/keyboard.h"
+#include "../drivers/input/keyboard.h"
 #include "../fs/fat12.h"
 #include "string.h"
 #include <stdint.h>

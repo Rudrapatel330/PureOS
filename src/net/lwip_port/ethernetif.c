@@ -7,9 +7,9 @@
 #include "lwip/ethip6.h"
 #include "netif/etharp.h"
 #include "ethernetif.h"
-#include "../../drivers/pcnet.h"
+#include "../../drivers/net/pcnet.h"
 #include "../../drivers/virtio/virtio_net.h"
-#include "../../drivers/wifi.h"
+#include "../../drivers/net/wifi.h"
 
 #define IFNAME0 'e'
 #define IFNAME1 'n'

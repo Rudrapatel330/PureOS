@@ -1,5 +1,5 @@
-#include "../../kernel/elf.h"
-#include "../../kernel/syscall.h"
+#include "../kernel/sched/elf.h"
+#include "../kernel/sched/syscall.h"
 #include <stdint.h>
 #include <stdio.h>
 

@@ -1,8 +1,8 @@
 #include "acpi.h"
-#include "../../drivers/ports.h"
-#include "../memory.h"
+#include "../../drivers/bus/ports.h"
+#include "../mm/memory.h"
 #include "../string.h"
-#include "../bootlog.h"
+#include "../diag/bootlog.h"
 
 extern void print_serial(const char *);
 extern void k_itoa(int n, char *s);

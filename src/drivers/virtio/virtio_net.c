@@ -1,6 +1,6 @@
 #include "virtio_net.h"
-#include "../pci.h"
-#include "../ports.h"
+#include "../bus/pci.h"
+#include "../bus/ports.h"
 #include "../../kernel/string.h"
 
 extern void print_serial(const char *str);

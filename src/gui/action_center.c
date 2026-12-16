@@ -1,13 +1,13 @@
 #include "action_center.h"
 #include "shellbar_color.h"
-#include "../kernel/compositor.h"
-#include "../kernel/window.h"
-#include "../kernel/anim.h"
-#include "../kernel/gfx_2d.h"
+#include "../kernel/wm/compositor.h"
+#include "../kernel/wm/window.h"
+#include "../kernel/wm/anim.h"
+#include "../kernel/wm/gfx_2d.h"
 #include "../gui/font.h"
 #include "../kernel/string.h"
-#include "../drivers/mp3.h"
-#include "../apps/song_player.h"
+#include "../drivers/sound/mp3.h"
+#include "../apps/media/song_player.h"
 
 // ─── Layout Constants ────────────────────────────────────────────────
 #define AC_PANEL_W       700

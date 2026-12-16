@@ -1,14 +1,14 @@
-#include "../drivers/vga.h"
+#include "../drivers/video/vga.h"
 #include "../fs/fat12.h"
 #include "../gui/window.h"
 #include "string.h"
-#include "task.h"
-#include "sched.h"
+#include "sched/task.h"
+#include "sched/sched.h"
 #include "hal/smp.h"
 #include "hal/tlb.h"
 #include "hal/paging.h"
-#include "memmap.h"
-#include "vm.h"
+#include "mm/memmap.h"
+#include "mm/vm.h"
 #include <stddef.h>
 #include <stdint.h>
 

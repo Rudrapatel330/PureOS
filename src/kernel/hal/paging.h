@@ -4,7 +4,7 @@
 
 #include "isr.h"
 #include <stdint.h>
-#include "../buddy.h"
+#include "../mm/buddy.h"
 
 #define PAGE_OFFSET 0xFFFF888000000000ULL
 #define MMIO_WC_OFFSET 0xFFFF890000000000ULL

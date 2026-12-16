@@ -1,5 +1,5 @@
 #include "mail_core.h"
-#include "../kernel/heap.h"
+#include "mm/heap.h"
 #include "../kernel/string.h"
 
 extern void print_serial(const char *);

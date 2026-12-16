@@ -1,5 +1,5 @@
 #include "audio.h"
-#include "../../kernel/bootlog.h"
+#include "../../kernel/diag/bootlog.h"
 
 extern void print_serial(const char *str);
 

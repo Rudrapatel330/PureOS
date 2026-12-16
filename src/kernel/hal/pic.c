@@ -1,6 +1,6 @@
-#include "../../drivers/ports.h"
+#include "../../drivers/bus/ports.h"
 #include "isr.h"
-#include "../bootlog.h"
+#include "../diag/bootlog.h"
 
 // Initialize the PIC (Programmable Interrupt Controller)
 void pic_init() {

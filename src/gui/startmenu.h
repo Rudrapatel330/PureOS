@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#include "../kernel/window.h" // for rect_t
+#include "../kernel/wm/window.h" // for rect_t
 void startmenu_show(int x, int y);
 void startmenu_draw(uint32_t *buffer, rect_t clip);
 int startmenu_handle_mouse(int mx, int my, int buttons);

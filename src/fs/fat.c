@@ -1,6 +1,6 @@
 #include "fat.h"
-#include "../drivers/disk.h"
-#include "../kernel/heap.h"
+#include "../drivers/storage/disk.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
 #include "../boot/boot_info.h"
 #include "vfs.h"

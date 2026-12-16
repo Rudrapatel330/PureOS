@@ -1,7 +1,7 @@
 #include "pipe.h"
-#include "../kernel/heap.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
-#include "../kernel/task.h"
+#include "../kernel/sched/task.h"
 #include "vfs.h"
 
 #define PIPE_SIZE 4096

@@ -2,10 +2,10 @@
 // Inspired by Linux 6.18.64 Page Cache (mm/filemap.c, mm/readahead.c, mm/page-writeback.c)
 
 #include "page_cache.h"
-#include "../kernel/buddy.h"
+#include "../kernel/mm/buddy.h"
 #include "../kernel/hal/paging.h"
 #include "../kernel/string.h"
-#include "../drivers/timer.h"
+#include "../drivers/bus/timer.h"
 
 extern void print_serial(const char *str);
 

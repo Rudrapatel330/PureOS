@@ -1,17 +1,17 @@
 #include "hudmenu.h"
 #include "shellbar_color.h"
-#include "../kernel/compositor.h"
-#include "../kernel/window.h"
-#include "../kernel/anim.h"
-#include "../kernel/theme.h"
+#include "../kernel/wm/compositor.h"
+#include "../kernel/wm/window.h"
+#include "../kernel/wm/anim.h"
+#include "../kernel/wm/theme.h"
 #include "../kernel/config.h"
-#include "../kernel/heap.h"
-#include "../kernel/screen.h"
+#include "../kernel/mm/heap.h"
+#include "../kernel/wm/screen.h"
 #include "../kernel/string.h"
 #include "../fs/fs.h"
 #include "../gui/font.h"
 
-#include "../kernel/image.h"
+#include "../kernel/wm/image.h"
 
 #define HUD_LIST_W    720
 #define HUD_LIST_H    620

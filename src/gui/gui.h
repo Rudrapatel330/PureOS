@@ -4,7 +4,7 @@
 #include "../kernel/types.h"
 
 #include "../kernel/types.h"
-#include "../drivers/vbe.h" // Include VBE for kernel access
+#include "../drivers/video/vbe.h" // Include VBE for kernel access
 
 void gui_init();
 void put_pixel(int x, int y, u32 color);

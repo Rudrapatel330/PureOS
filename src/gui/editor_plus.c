@@ -1,16 +1,16 @@
-#include "../drivers/keyboard.h"
-#include "../drivers/vga.h"
+#include "../drivers/input/keyboard.h"
+#include "../drivers/video/vga.h"
 #include "../fs/fat12.h"
-#include "../kernel/mem.h"
+#include "../kernel/mm/mem.h"
 #include "../kernel/string.h"
-#include "../kernel/window.h"
+#include "../kernel/wm/window.h"
 
 ```c
-#include "../drivers/keyboard.h"
+#include "../drivers/input/keyboard.h"
 #include "../fs/fat12.h"
-#include "../kernel/mem.h"
+#include "../kernel/mm/mem.h"
 #include "../kernel/string.h"
-#include "../kernel/window.h" // Already included or redundant if window.h has everything
+#include "../kernel/wm/window.h" // Already included or redundant if window.h has everything
 
 #define EDITOR_MAX_LINES 1024
 #define EDITOR_GUTTER_W 40

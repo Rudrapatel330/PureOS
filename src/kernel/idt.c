@@ -1,6 +1,6 @@
 // idt.c
 #include "idt.h"
-#include "../drivers/vga.h"
+#include "../drivers/video/vga.h"
 
 struct idt_entry idt[256];
 struct idt_ptr idtp;

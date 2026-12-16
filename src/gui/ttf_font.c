@@ -1,7 +1,7 @@
 #include "ttf_font.h"
-#include "../kernel/heap.h"
+#include "../kernel/mm/heap.h"
 #include "../kernel/string.h"
-#include "../kernel/window.h"
+#include "../kernel/wm/window.h"
 #include "../kernel/config.h"
 #include <math.h>
 

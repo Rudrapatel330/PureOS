@@ -1,8 +1,8 @@
 #include "ohci.h"
-#include "../../kernel/heap.h"
-#include "../../kernel/spinlock.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/sched/spinlock.h"
 #include "../../kernel/string.h"
-#include "../ports.h"
+#include "../bus/ports.h"
 #include "usb.h"
 
 static spinlock_irq_t ohci_ctrl_lock = {{0}, 0};

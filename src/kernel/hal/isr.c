@@ -1,9 +1,9 @@
 // isr.c - Full Implementation with Debug
 #include "isr.h"
-#include "../../drivers/ports.h"
-#include "../../drivers/vga.h"
+#include "../../drivers/bus/ports.h"
+#include "../../drivers/video/vga.h"
 #include "../string.h"
-#include "../crash.h"
+#include "../diag/crash.h"
 #include "idt.h"
 
 isr_t interrupt_handlers[256];

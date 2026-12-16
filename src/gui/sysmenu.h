@@ -2,7 +2,7 @@
 #define SYSMENU_H
 
 #include <stdint.h>
-#include "../kernel/window.h" // for rect_t
+#include "../kernel/wm/window.h" // for rect_t
 
 void sysmenu_init(void);
 void sysmenu_toggle(void);
