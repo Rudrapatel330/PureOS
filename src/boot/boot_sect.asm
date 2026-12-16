@@ -18,11 +18,20 @@ _start:
     ; Save boot drive
     mov [boot_drive], dl
     
-    ; Enable A20 line (Fast A20)
+    ; Enable A20 line (imitate Linux a20.c: BIOS 0x2401 fallback + Fast A20 reset-safe)
+    mov ax, 0x2401
+    int 0x15
+    jnc .a20_done
+
+    ; Fallback: Fast A20 gate via port 0x92
     in al, 0x92
-    or al, 2
+    test al, 0x02
+    jnz .a20_done
+    or al, 0x02
+    and al, 0xFE     ; CRITICAL: Prevent bit 0 (fast CPU reset) from triggering!
     out 0x92, al
 
+.a20_done:
     ; Serial trace 'S' (Start)
     mov al, 'S'
     mov dx, 0x3F8

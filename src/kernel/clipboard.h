@@ -13,4 +13,8 @@ const char *clipboard_paste();
 void clipboard_set_operation(int op);
 int clipboard_get_operation();
 
+void clipboard_set_phone_info(uint32_t handle, const char *orig_name);
+uint32_t clipboard_get_phone_handle(void);
+const char *clipboard_get_phone_filename(void);
+
 #endif

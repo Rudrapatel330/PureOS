@@ -1,5 +1,5 @@
 #include "fat12.h"
-#include "../drivers/ata.h"
+#include "../drivers/disk.h"
 #include "../drivers/ports.h" // For print_serial
 #include "../kernel/heap.h"
 #include "../kernel/memory.h"
@@ -36,7 +36,7 @@ uint16_t fat12_get_next_cluster(uint16_t cluster) {
   uint32_t fat_sector = fat_start_sector + (fat_offset / 512);
   uint32_t fat_ent_offset = fat_offset % 512;
 
-  ata_read_sector(fat_sector, disk_buffer_sector);
+  disk_read_sector(fat_sector, disk_buffer_sector);
 
   uint16_t next_cluster;
   if (cluster & 1) {
@@ -57,7 +57,7 @@ void fs_init() {
     return;
 
   // Read Sector 0 (BPB)
-  if (!ata_read_sector(0, disk_buffer_sector)) {
+  if (!disk_read_sector(0, disk_buffer_sector)) {
     print_str("[FS] Disk Read Error on Sector 0\n");
     return;
   }
@@ -108,12 +108,12 @@ void fs_print_debug() {
     if (cwd_cluster == 0) {
       if (sector_idx >= root_sectors)
         break;
-      ata_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
+      disk_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
       sector_idx++;
     } else {
       // Cluster based
       uint32_t lba = data_start_sector + (cluster - 2);
-      ata_read_sector(lba, disk_buffer_sector);
+      disk_read_sector(lba, disk_buffer_sector);
     }
 
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
@@ -186,11 +186,11 @@ int fs_list_files(const char *path, FileInfo *buffer, int max_files) {
     if (cwd_cluster == 0) {
       if (sector_idx >= root_sectors)
         break;
-      ata_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
+      disk_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
       sector_idx++;
     } else {
       uint32_t lba = data_start_sector + (cluster - 2);
-      ata_read_sector(lba, disk_buffer_sector);
+      disk_read_sector(lba, disk_buffer_sector);
     }
 
     fat_dir_entry_t *directory = (fat_dir_entry_t *)disk_buffer_sector;
@@ -282,11 +282,11 @@ int fs_read(const char *filename, uint8_t *buffer) {
     if (cwd_cluster == 0) {
       if (sector_idx >= root_sectors)
         break;
-      ata_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
+      disk_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
       sector_idx++;
     } else {
       uint32_t lba = data_start_sector + (cluster - 2);
-      ata_read_sector(lba, disk_buffer_sector);
+      disk_read_sector(lba, disk_buffer_sector);
     }
 
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
@@ -339,7 +339,7 @@ int fs_read(const char *filename, uint8_t *buffer) {
         // FOUND!
         uint16_t cluster = dir[j].first_cluster_low;
         uint32_t cluster_lba = data_start_sector + (cluster - 2);
-        ata_read_sector(cluster_lba, buffer);
+        disk_read_sector(cluster_lba, buffer);
         return 1;
       }
     }
@@ -360,7 +360,7 @@ void fat_write_entry(uint16_t cluster, uint16_t value) {
   uint32_t fat_ent_offset = fat_offset % 512;
 
   // Read FAT sector
-  ata_read_sector(fat_sector, disk_buffer_sector);
+  disk_read_sector(fat_sector, disk_buffer_sector);
 
   // Update Entry
   if (cluster & 1) { // Odd
@@ -378,7 +378,7 @@ void fat_write_entry(uint16_t cluster, uint16_t value) {
   }
 
   // Write back
-  ata_write_sector(fat_sector, disk_buffer_sector);
+  disk_write_sector(fat_sector, disk_buffer_sector);
   // TODO: Write to FAT2 as well? Skipping for speed/simplicity.
 }
 
@@ -406,7 +406,7 @@ int fs_write(const char *filename, const uint8_t *buffer, uint32_t size) {
       lba = data_start_sector + (search_cluster - 2);
     }
 
-    ata_read_sector(lba, disk_buffer_sector);
+    disk_read_sector(lba, disk_buffer_sector);
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
 
     for (int j = 0; j < 16; j++) {
@@ -462,11 +462,11 @@ int fs_write(const char *filename, const uint8_t *buffer, uint32_t size) {
         for (uint32_t k = 0; k < copy_size; k++)
           write_buf[k] = buffer[k];
 
-        ata_write_sector(cluster_lba, write_buf);
+        disk_write_sector(cluster_lba, write_buf);
 
         // Update Size
         dir[j].size = size;
-        ata_write_sector(lba, disk_buffer_sector); // Write Dir Entry back
+        disk_write_sector(lba, disk_buffer_sector); // Write Dir Entry back
         return 1;
       }
     }
@@ -496,7 +496,7 @@ int fs_write(const char *filename, const uint8_t *buffer, uint32_t size) {
       dir_lba = data_start_sector + (lp_cluster - 2);
     }
 
-    ata_read_sector(dir_lba, disk_buffer_sector);
+    disk_read_sector(dir_lba, disk_buffer_sector);
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
 
     for (int j = 0; j < 16; j++) {
@@ -524,7 +524,7 @@ found_slot:
 
   // 2. Find Free Cluster (Scan FAT)
   uint16_t free_cluster = 0;
-  ata_read_sector(fat_start_sector, disk_buffer_sector);
+  disk_read_sector(fat_start_sector, disk_buffer_sector);
 
   // Skip 0 and 1
   for (int c = 2; c < 128; c++) {
@@ -558,13 +558,13 @@ found_slot:
   for (int k = 0; k < copy_size; k++)
     write_buf[k] = buffer[k];
 
-  ata_write_sector(cluster_lba, write_buf);
+  disk_write_sector(cluster_lba, write_buf);
 
   // 4. Update FAT
   fat_write_entry(free_cluster, 0xFFF);
 
   // 5. Update Directory
-  ata_read_sector(dir_lba, disk_buffer_sector);
+  disk_read_sector(dir_lba, disk_buffer_sector);
   fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
 
   // Parse Filename (Simple: "NAME    EXT")
@@ -598,7 +598,7 @@ found_slot:
   dir[dir_entry_idx].size = size;
 
   // Write Dir Sector Back
-  ata_write_sector(dir_lba, disk_buffer_sector);
+  disk_write_sector(dir_lba, disk_buffer_sector);
 
   return 1;
 }
@@ -621,7 +621,7 @@ int fs_delete(const char *filename) {
       lba = data_start_sector + (search_cluster - 2);
     }
 
-    ata_read_sector(lba, disk_buffer_sector);
+    disk_read_sector(lba, disk_buffer_sector);
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
 
     for (int j = 0; j < 16; j++) {
@@ -663,7 +663,7 @@ int fs_delete(const char *filename) {
       if (match && !*a && !*b) {
         uint16_t cluster = dir[j].first_cluster_low;
         dir[j].name[0] = 0xE5;
-        ata_write_sector(lba, disk_buffer_sector);
+        disk_write_sector(lba, disk_buffer_sector);
 
         while (cluster >= 2 && cluster < 0xFF0) {
           uint16_t next_cluster = fat12_get_next_cluster(cluster);
@@ -704,7 +704,7 @@ int fs_rename(const char *old_name, const char *new_name) {
       lba = data_start_sector + (search_cluster - 2);
     }
 
-    ata_read_sector(lba, disk_buffer_sector);
+    disk_read_sector(lba, disk_buffer_sector);
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
 
     for (int j = 0; j < 16; j++) {
@@ -766,7 +766,7 @@ int fs_rename(const char *old_name, const char *new_name) {
             c -= 32;
           dir[j].ext[di++] = c;
         }
-        ata_write_sector(lba, disk_buffer_sector);
+        disk_write_sector(lba, disk_buffer_sector);
         return 1;
       }
     }
@@ -793,11 +793,11 @@ int fs_cd(const char *path) {
     if (cwd_cluster == 0) {
       if (sector_idx >= root_sectors)
         break;
-      ata_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
+      disk_read_sector(root_start_sector + sector_idx, disk_buffer_sector);
       sector_idx++;
     } else {
       uint32_t lba = data_start_sector + (cluster - 2);
-      ata_read_sector(lba, disk_buffer_sector);
+      disk_read_sector(lba, disk_buffer_sector);
     }
 
     fat_dir_entry_t *dir = (fat_dir_entry_t *)disk_buffer_sector;
@@ -886,7 +886,7 @@ int fs_mkdir(const char *name) {
 
   // 2. Find Free Cluster
   uint16_t free_cluster = 0;
-  ata_read_sector(fat_start_sector, disk_buffer_sector);
+  disk_read_sector(fat_start_sector, disk_buffer_sector);
   for (int c = 2; c < 128; c++) {
     // Read entry c
     uint32_t offset = c + (c / 2);
@@ -930,7 +930,7 @@ int fs_mkdir(const char *name) {
 
   // Write Init Sector
   uint32_t cluster_lba = data_start_sector + (free_cluster - 2);
-  ata_write_sector(cluster_lba, sector_buf);
+  disk_write_sector(cluster_lba, sector_buf);
 
   // Mark FAT
   fat_write_entry(free_cluster, 0xFFF);
@@ -950,7 +950,7 @@ int fs_mkdir(const char *name) {
       lba = data_start_sector + (p_cluster - 2);
     }
 
-    ata_read_sector(lba, disk_buffer_sector);
+    disk_read_sector(lba, disk_buffer_sector);
     fat_dir_entry_t *p_dir = (fat_dir_entry_t *)disk_buffer_sector;
 
     for (int j = 0; j < 16; j++) {
@@ -974,7 +974,7 @@ int fs_mkdir(const char *name) {
         p_dir[j].first_cluster_low = free_cluster;
         p_dir[j].size = 0;
 
-        ata_write_sector(lba, disk_buffer_sector);
+        disk_write_sector(lba, disk_buffer_sector);
         return 1;
       }
     }

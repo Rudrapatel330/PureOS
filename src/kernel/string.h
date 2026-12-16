@@ -36,6 +36,7 @@ void *memchr(const void *s, int c, size_t n);
 char *strpbrk(const char *s, const char *accept);
 char *strrchr(const char *s, int c);
 char *realpath(const char *path, char *resolved_path);
+char *strdup(const char *s);
 
 #ifdef __cplusplus
 }

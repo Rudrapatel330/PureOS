@@ -3,31 +3,125 @@
 
 // Simple implementation of math functions if libm not linked
 // In kernel environment we usually have to implement these or link libm
+#define PI 3.141592653589793f
+#define TWO_PI 6.283185307179586f
+
+// Fast, robust kernel power of two (2^x) without libm
+static float k_exp2(float x) {
+  if (x <= -30.0f)
+    return 0.0f;
+  if (x >= 30.0f)
+    return 1073741824.0f;
+
+  int n = (int)x;
+  if (x < (float)n)
+    n--;
+  float f = x - (float)n; // 0.0f <= f < 1.0f
+
+  float p2n;
+  if (n >= 0) {
+    p2n = (float)(1 << n);
+  } else {
+    p2n = 1.0f / (float)(1 << (-n));
+  }
+
+  // Taylor series expansion for 2^f = e^(f * ln(2)) on [0, 1)
+  // ln(2) = 0.6931471805599453f
+  float u = f * 0.6931471805599453f;
+  float u2 = u * u;
+  float u3 = u2 * u;
+  float u4 = u2 * u2;
+  float u5 = u4 * u;
+  float u6 = u3 * u3;
+  float ef = 1.0f + u + (u2 * 0.5f) + (u3 * 0.16666666666666666f) +
+             (u4 * 0.041666666666666664f) + (u5 * 0.008333333333333333f) +
+             (u6 * 0.001388888888888889f);
+
+  return p2n * ef;
+}
+
+// Full mathematical power function: base^exp
 static float k_pow(float base, float exp) {
-  // Simple integer power for now or use Taylor series if needed
-  // For our easing, we mostly need squares/cubes
+  if (exp == 0.0f)
+    return 1.0f;
+  if (exp == 1.0f)
+    return base;
+  if (base == 0.0f)
+    return (exp > 0.0f) ? 0.0f : 1.0f;
+  if (base == 1.0f)
+    return 1.0f;
   if (exp == 2.0f)
     return base * base;
+  if (exp == 3.0f)
+    return base * base * base;
 
-  // For generic pow, return base
-  return base;
+  // Optimized base 2.0 path (primary consumer: CSS/Easing EXPO & ELASTIC curves)
+  if (base == 2.0f) {
+    return k_exp2(exp);
+  }
+
+  // Integer exponent fast path via binary exponentiation
+  int int_exp = (int)exp;
+  if (exp == (float)int_exp) {
+    if (int_exp < 0) {
+      if (base == 0.0f)
+        return 0.0f;
+      base = 1.0f / base;
+      int_exp = -int_exp;
+    }
+    float res = 1.0f;
+    float cur = base;
+    while (int_exp > 0) {
+      if (int_exp & 1)
+        res *= cur;
+      cur *= cur;
+      int_exp >>= 1;
+    }
+    return res;
+  }
+
+  // Generic float base^exp = 2^(exp * log2(base))
+  if (base <= 0.0f)
+    return 0.0f;
+
+  // Extract IEEE-754 exponent and mantissa for base
+  union { float f; uint32_t u; } un;
+  un.f = base;
+  int e = (int)((un.u >> 23) & 0xFF) - 127;
+  un.u = (un.u & 0x007FFFFF) | 0x3F800000; // m in [1.0, 2.0)
+  float m = un.f;
+
+  // Rational Padé approximation for ln(m): y = (m - 1) / (m + 1)
+  float y = (m - 1.0f) / (m + 1.0f);
+  float y2 = y * y;
+  float ln_m = 2.0f * y * (1.0f + y2 * (0.333333333f + y2 * (0.2f + y2 * 0.14285714f)));
+  // log2(m) = ln(m) / ln(2) = ln(m) * 1.4426950408889634f
+  float log2_base = (float)e + (ln_m * 1.4426950408889634f);
+
+  return k_exp2(exp * log2_base);
 }
 
 static float k_sin(float x) {
-  // Taylor series approximation for sin(x)
-  // sin(x) = x - x^3/3! + x^5/5! - x^7/7!
+  // Modulo range reduction into [-PI, PI] to prevent polynomial divergence
+  while (x > PI)
+    x -= TWO_PI;
+  while (x < -PI)
+    x += TWO_PI;
+
+  // Taylor series approximation: sin(x) = x - x^3/6 + x^5/120 - x^7/5040 + x^9/362880
+  float x2 = x * x;
   float t = x;
   float res = t;
-  t *= -x * x;
+  t *= -x2;
   res += t / 6.0f;
-  t *= -x * x;
+  t *= -x2;
   res += t / 120.0f;
-  t *= -x * x;
+  t *= -x2;
   res += t / 5040.0f;
+  t *= -x2;
+  res += t / 362880.0f;
   return res;
 }
-
-#define PI 3.1415926535f
 
 float apply_easing(float t, int type) {
   if (t < 0.0f)
@@ -109,38 +203,59 @@ void anim_tick(animation_t *anim, float dt) {
     return;
 
   if (anim->mode == ANIM_MODE_SPRING) {
-    // Sub-ticking: break large dt into small 8ms steps for physical stability
-    // This prevents "exploding" springs when framerate dips occur.
+    // 2nd-Order Runge-Kutta (RK2 Midpoint) integration with exact fractional substeps
     float remaining_dt = dt;
-    const float step_dt = 0.008f; // 8ms fixed step
+    const float step_dt = 0.008f; // 8ms maximum physical substep
 
-    while (remaining_dt > 0.0f) {
-      float current_step = (remaining_dt > step_dt) ? step_dt : remaining_dt;
+    float inv_m = (anim->mass > 0.0001f) ? (1.0f / anim->mass) : 1.0f;
+    float k = anim->stiffness;
+    float d = anim->damping;
 
-      // Force = -k * x - d * v
-      float displacement = anim->current_val - anim->end_val;
-      float force =
-          -anim->stiffness * displacement - anim->damping * anim->velocity;
+    while (remaining_dt > 0.0001f) {
+      float h = (remaining_dt > step_dt) ? step_dt : remaining_dt;
 
-      // a = F / m
-      float acceleration = force / anim->mass;
+      // Current state displacement and velocity
+      float x0 = anim->current_val - anim->end_val;
+      float v0 = anim->velocity;
 
-      // Integrate
-      anim->velocity += acceleration * current_step;
-      anim->current_val += anim->velocity * current_step;
+      // Acceleration at t0: a0 = (-k * x0 - d * v0) / m
+      float a0 = (-k * x0 - d * v0) * inv_m;
 
-      remaining_dt -= step_dt;
+      // Midpoint estimation at t0 + h/2
+      float half_h = h * 0.5f;
+      float x_mid = x0 + v0 * half_h;
+      float v_mid = v0 + a0 * half_h;
+
+      // Acceleration at midpoint
+      float a_mid = (-k * x_mid - d * v_mid) * inv_m;
+
+      // Full step integration using midpoint derivative
+      anim->current_val += v_mid * h;
+      anim->velocity += a_mid * h;
+
+      remaining_dt -= h;
     }
 
-    // Stop Condition
+    // Stop Condition: Use high precision thresholds for normalized values (scale/opacity <= 2.0)
+    // so scale springs don't terminate prematurely on frame 1 or 2.
     float displacement = anim->current_val - anim->end_val;
     float abs_disp = (displacement < 0) ? -displacement : displacement;
     float abs_vel = (anim->velocity < 0) ? -anim->velocity : anim->velocity;
 
-    if (abs_disp < 0.5f && abs_vel < 1.0f) {
+    float total_range = anim->end_val - anim->start_val;
+    if (total_range < 0) total_range = -total_range;
+
+    float disp_thresh = 0.5f;
+    float vel_thresh = 1.0f;
+    if (total_range <= 2.0f) {
+      disp_thresh = 0.002f;
+      vel_thresh = 0.01f;
+    }
+
+    if (abs_disp < disp_thresh && abs_vel < vel_thresh) {
       anim->current_val = anim->end_val;
       anim->active = 0;
-      anim->velocity = 0;
+      anim->velocity = 0.0f;
       if (anim->on_complete) {
         anim->on_complete(anim->user_data);
       }

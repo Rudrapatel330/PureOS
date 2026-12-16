@@ -1,6 +1,6 @@
 #include "../kernel/ui_layout.h"
 #include "recorder.h"
-#include "../drivers/ac97.h"
+#include "../drivers/sound/audio.h"
 #include "../kernel/heap.h"
 #include "../kernel/string.h"
 #include "../kernel/theme.h"
@@ -195,16 +195,16 @@ void recorder_update(window_t *win) {
     if (!s) return;
 
     if (s->state == STATE_RECORDING) {
-        // Read ALL available chunks from the AC97 driver
+        // Read ALL available chunks from the active audio capture driver
         while (s->current_size + 1024 <= RECORDER_BUFFER_SIZE) {
-            uint32_t read = ac97_read_capture(s->buffer + s->current_size, 1024);
+            uint32_t read = audio_read_capture(s->buffer + s->current_size, 1024);
             if (read == 0) break;
             s->current_size += read;
         }
 
         if (s->current_size >= RECORDER_BUFFER_SIZE - 1024) {
             s->state = STATE_IDLE;
-            ac97_stop_capture();
+            audio_stop_capture();
         }
         win->needs_redraw = 1;
     } else if (s->state == STATE_PLAYING) {
@@ -214,19 +214,24 @@ void recorder_update(window_t *win) {
             uint32_t chunk = 4096;
             if (s->play_pos + chunk > s->current_size) chunk = s->current_size - s->play_pos;
             
-            ac97_stream_pcm(s->buffer + s->play_pos, chunk, 48000, 16, 2);
+            audio_stream_pcm(s->buffer + s->play_pos, chunk, 48000, 16, 2);
             s->play_pos += chunk;
         } else {
             s->state = STATE_IDLE;
             s->play_pos = 0;
-            ac97_stop_playback();
+            audio_stop_playback();
         }
         win->needs_redraw = 1;
     }
 }
 
 static void recorder_on_mouse(window_t *win, int mx, int my, int btns) {
-    if (!win || (btns & 1) == 0) return;
+    if (!win) return;
+    static int prev_rec_btn = 0;
+    int is_click = (btns & 1) && !(prev_rec_btn & 1);
+    prev_rec_btn = btns;
+
+    if (!is_click) return;
     recorder_app_t *s = get_state(win);
     if (!s) return;
     
@@ -242,10 +247,10 @@ static void recorder_on_mouse(window_t *win, int mx, int my, int btns) {
             s->state = STATE_RECORDING;
             s->start_ticks = get_timer_ticks();
             s->current_size = 0;
-            ac97_start_capture(s->buffer, RECORDER_BUFFER_SIZE);
+            audio_start_capture(s->buffer, RECORDER_BUFFER_SIZE);
         } else if (s->state == STATE_RECORDING) {
             s->state = STATE_IDLE;
-            ac97_stop_capture();
+            audio_stop_capture();
         }
         win->needs_redraw = 1;
     }
@@ -257,7 +262,7 @@ static void recorder_on_mouse(window_t *win, int mx, int my, int btns) {
             s->play_pos = 0;
         } else if (s->state == STATE_PLAYING) {
             s->state = STATE_IDLE;
-            ac97_stop_playback();
+            audio_stop_playback();
         }
         win->needs_redraw = 1;
     }
@@ -269,8 +274,8 @@ static void recorder_on_close(window_t *win) {
     if (!win) return;
     recorder_app_t *s = get_state(win);
     if (s) {
-        if (s->state == STATE_RECORDING) ac97_stop_capture();
-        if (s->state == STATE_PLAYING) ac97_stop_playback();
+        if (s->state == STATE_RECORDING) audio_stop_capture();
+        if (s->state == STATE_PLAYING) audio_stop_playback();
         if (s->buffer) {
             kfree(s->buffer);
             s->buffer = 0;
@@ -309,6 +314,7 @@ void recorder_init(void) {
         kfree(s);
         return;
     }
+    winmgr_set_window_size_limits(win, 540, 360, 0, 0);
     
     win->user_data = s;
     win->app_type = 14; 

@@ -250,8 +250,16 @@ void *kmalloc_ap(size_t size, uint32_t *phys) {
     return 0;
   uint32_t addr = (uint32_t)(uintptr_t)ptr;
   uint32_t aligned = (addr + 0xFFF) & ~0xFFF;
-  if (phys)
-    *phys = aligned;
+  if (phys) {
+    // Convert the virtual heap address to a physical address.
+    // PureOS heap is currently identity mapped below 1GB (starts at 0x4000000).
+    // If the address is >= 0xC0000000, subtract 0xC0000000.
+    if (aligned >= 0xC0000000) {
+      *phys = aligned - 0xC0000000;
+    } else {
+      *phys = aligned;
+    }
+  }
   // Return a pointer to the page-aligned region within the allocation.
   // IMPORTANT: This pointer must NOT be passed to kfree() — only the
   // original kmalloc pointer should be freed. Since kmalloc_ap is only used

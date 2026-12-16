@@ -4,9 +4,14 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::panic::PanicInfo;
 
+pub mod arch;
 pub mod heap;
 pub mod usb_ffi;
 pub mod ehci;
+pub mod video_accel;
+pub mod linux_compat;
+pub mod xhci;
+pub mod hid_report;
 
 struct KernelAlloc;
 
@@ -30,11 +35,13 @@ fn panic(_info: &PanicInfo) -> ! {
     unsafe {
         extern "C" {
             fn print_serial(s: *const u8);
+            fn kernel_diag_band(y_start: u32, height: u32, color: u32);
         }
+        kernel_diag_band(700, 30, 0xFFFF0000); // Bright Red: RUST PANIC
         print_serial(b"RUST PANIC!\n\0".as_ptr());
     }
     loop {
-        unsafe { core::arch::asm!("hlt"); }
+        unsafe { core::arch::asm!("pause"); }
     }
 }
 
@@ -42,3 +49,4 @@ fn panic(_info: &PanicInfo) -> ! {
 pub extern "C" fn rust_test() -> u32 {
     42
 }
+

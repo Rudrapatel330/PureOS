@@ -4,11 +4,12 @@
 #include <stdint.h>
 
 #define FS_MAX_FILENAME 32
-#define FS_MAX_FILES 64
+#define FS_MAX_FILES 128
 
 typedef struct {
   char name[FS_MAX_FILENAME];
   int size;
+  int capacity;
   const char *content; // For RamFS
   int flags;           // 0=File, 1=Directory
 } file_entry_t;
@@ -33,5 +34,6 @@ void ramfs_add_binary_file(const char *name, const unsigned char *data,
 int fs_write(const char *filename, const uint8_t *buffer, uint32_t size);
 int fs_delete(const char *filename);
 int fs_mkdir(const char *path);
+void make_safe_ram_name(const char *orig_name, char *safe_out, int max_len);
 
 #endif

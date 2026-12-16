@@ -11,6 +11,7 @@ static void disable_pic(void) {
 }
 
 void lapic_write(uint32_t reg, uint32_t data) {
+  if (!local_apic_phys_addr) return;
   // Memory mapped write
   volatile uint32_t *apic =
       (volatile uint32_t *)(uintptr_t)(local_apic_phys_addr + reg);
@@ -18,13 +19,17 @@ void lapic_write(uint32_t reg, uint32_t data) {
 }
 
 uint32_t lapic_read(uint32_t reg) {
+  if (!local_apic_phys_addr) return 0;
   // Memory mapped read
   volatile uint32_t *apic =
       (volatile uint32_t *)(uintptr_t)(local_apic_phys_addr + reg);
   return *apic;
 }
 
-void lapic_eoi(void) { lapic_write(LAPIC_EOI, 0); }
+void lapic_eoi(void) {
+  if (!local_apic_phys_addr) return;
+  lapic_write(LAPIC_EOI, 0);
+}
 
 void lapic_init(void) {
   if (local_apic_phys_addr == 0) {
@@ -67,8 +72,17 @@ void lapic_send_ipi(uint8_t target_apic_id, uint32_t flags) {
   lapic_write(LAPIC_ICR_HIGH, ((uint32_t)target_apic_id) << 24);
   lapic_write(LAPIC_ICR_LOW, flags);
 
-  // Wait for delivery status bit to clear
-  while (lapic_read(LAPIC_ICR_LOW) & (1 << 12)) {
+  // Wait for delivery status bit to clear with bounded timeout
+  uint32_t timeout = 100000;
+  while ((lapic_read(LAPIC_ICR_LOW) & (1 << 12)) && --timeout) {
     __asm__ volatile("pause");
+  }
+}
+
+void lapic_send_ipi_mask(uint32_t cpu_mask, uint32_t flags) {
+  for (int i = 0; i < num_cpus && i < MAX_CPUS; i++) {
+    if (cpu_mask & (1 << i)) {
+      lapic_send_ipi(cpus[i].apic_id, flags);
+    }
   }
 }

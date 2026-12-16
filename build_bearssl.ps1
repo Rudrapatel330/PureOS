@@ -12,7 +12,7 @@ foreach ($f in $files) {
     # Only recompile if source is newer than object (simple make behavior)
     if (!(Test-Path $obj) -or (Get-Item $src).LastWriteTime -gt (Get-Item $obj).LastWriteTime) {
         Write-Host "Compiling $($f.Name)..."
-        $process = Start-Process ".\tools\bin\x86_64-elf-gcc.exe" -ArgumentList "-ffreestanding -mno-red-zone -mno-mmx -O2 -mcmodel=large -c `"$src`" -o `"$obj`" -Iinclude -Isrc\kernel -Isrc\drivers -Isrc\net -Isrc\net\lib\bearssl\inc -Isrc\net\lib\bearssl\src" -NoNewWindow -Wait -PassThru
+        $process = Start-Process ".\tools\bin\x86_64-elf-gcc.exe" -ArgumentList "-ffreestanding -mno-red-zone -mno-mmx -msse4.1 -maes -mpclmul -O2 -mcmodel=large -c `"$src`" -o `"$obj`" -Iinclude -Isrc\kernel -Isrc\drivers -Isrc\net -Isrc\net\lib\bearssl\inc -Isrc\net\lib\bearssl\src" -NoNewWindow -Wait -PassThru
         if ($process.ExitCode -ne 0) {
             Write-Error "Failed to compile $($f.Name)"
             exit 1

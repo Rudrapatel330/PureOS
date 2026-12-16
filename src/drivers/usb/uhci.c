@@ -1,8 +1,15 @@
 #include "uhci.h"
 #include "../../kernel/heap.h"
+#include "../../kernel/spinlock.h"
 #include "../../kernel/string.h"
 #include "../ports.h"
 #include "usb.h"
+
+static spinlock_irq_t uhci_ctrl_lock = {{0}, 0};
+
+uint32_t uhci_decode_actual_len(uint32_t ctrl_status) {
+  return ((ctrl_status & 0x7FFU) + 1U) & 0x7FFU;
+}
 
 extern void print_serial(const char *str);
 extern void k_itoa(int n, char *s);
@@ -66,8 +73,12 @@ static usb_hcd_t uhci_hcd = {
 };
 
 void uhci_init(uint32_t base_io) {
-  if (num_controllers >= 4)
+  if (!base_io || num_controllers >= 4)
     return;
+  if (inw(base_io + UHCI_USBCMD) == 0xFFFFU) {
+    print_serial("USB: UHCI absent (0xFFFF), skipping.\n");
+    return;
+  }
 
   print_serial("USB: Initializing UHCI Controller...\n");
 
@@ -86,20 +97,23 @@ void uhci_init(uint32_t base_io) {
   }
 
   // Setup Frame List
-  uint32_t phys;
+  uint32_t phys = 0;
   hc->frame_list = (uint32_t *)kmalloc_ap(4096, &phys);
+  if (!hc->frame_list || phys == 0) return;
   hc->frame_list_phys = phys;
   for (int i = 0; i < 1024; i++) hc->frame_list[i] = 1;
 
   // Allocate Standard TD pool
-  uint32_t td_phys;
+  uint32_t td_phys = 0;
   hc->td_pool = (uhci_td_t *)kmalloc_ap(sizeof(uhci_td_t) * TD_POOL_SIZE, &td_phys);
+  if (!hc->td_pool || td_phys == 0) return;
   hc->td_pool_phys = td_phys;
   memset(hc->td_pool, 0, sizeof(uhci_td_t) * TD_POOL_SIZE);
 
   // Allocate Isochronous TD pool
-  uint32_t iso_phys;
+  uint32_t iso_phys = 0;
   hc->iso_tds = (uhci_td_t *)kmalloc_ap(sizeof(uhci_td_t) * ISO_TD_COUNT, &iso_phys);
+  if (!hc->iso_tds || iso_phys == 0) return;
   hc->iso_tds_phys = iso_phys;
   memset(hc->iso_tds, 0, sizeof(uhci_td_t) * ISO_TD_COUNT);
 
@@ -116,8 +130,11 @@ void uhci_init(uint32_t base_io) {
 static int uhci_control_transfer(struct usb_device *dev,
                                  usb_setup_packet_t *setup, void *buffer,
                                  uint16_t length) {
+  if (!dev || !setup || (length > 0 && !buffer)) return -1;
   uhci_controller_t *hc = (uhci_controller_t *)uhci_hcd.data;
-  if (!hc) return -1;
+  if (!hc || !hc->td_pool || !hc->frame_list) return -1;
+
+  spinlock_irq_acquire(&uhci_ctrl_lock);
 
   uhci_td_t *td_setup = &hc->td_pool[0];
   uhci_td_t *td_data = &hc->td_pool[1];
@@ -155,6 +172,7 @@ static int uhci_control_transfer(struct usb_device *dev,
     for (volatile int j = 0; j < 100; j++);
   }
   hc->frame_list[target_frame] = 1;
+  spinlock_irq_release(&uhci_ctrl_lock);
 
   return (timeout <= 0) ? -1 : 0;
 }
@@ -162,8 +180,9 @@ static int uhci_control_transfer(struct usb_device *dev,
 static int uhci_start_isochronous_in(struct usb_device *dev, uint8_t endpoint,
                                    void *buffer, uint16_t length,
                                    void (*callback)(uint8_t *data, int len)) {
+  if (!dev || (length > 0 && !buffer)) return -1;
   uhci_controller_t *hc = (uhci_controller_t *)uhci_hcd.data;
-  if (!hc) return -1;
+  if (!hc || !hc->iso_tds || !hc->frame_list) return -1;
 
   print_serial("USB: Scheduling Isochronous streaming...\n");
 
@@ -211,10 +230,10 @@ static void uhci_poll_fn(usb_hcd_t *hcd) {
     
     // Check if TD completed (no longer active)
     if (!(td->control_status & TD_STATUS_ACTIVE) && (td->buffer_ptr != 0)) {
-      uint32_t actual_len = ((td->control_status >> 0) & 0x7FF) + 1;
-      uint16_t cc = (td->control_status >> 17) & 0x03; // UHCI error bits
+      uint32_t actual_len = uhci_decode_actual_len(td->control_status);
+      uint16_t err_bits = (td->control_status >> 17) & 0x3F; // UHCI TD status error bits (17..22)
       
-      if (actual_len > 0 && actual_len <= hc->iso_pkt_size && hc->iso_cb) {
+      if (err_bits == 0 && actual_len > 0 && actual_len <= hc->iso_pkt_size && hc->iso_cb) {
         hc->iso_cb((uint8_t *)(uintptr_t)td->buffer_ptr, (int)actual_len);
       }
       

@@ -8,6 +8,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 bitflags = "2.4"
+xhci = "0.9"
 
 [profile.dev]
 panic = "abort"

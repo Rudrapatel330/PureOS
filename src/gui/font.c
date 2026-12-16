@@ -84,6 +84,151 @@ uint8_t font_get_aa_pixel_16(unsigned char c, int x, int y) {
     return font16x16_aa[c][y][x];
 }
 
+static int font_get_char_width(unsigned char c, int size) {
+    if (c == ' ') return (size * 7 + 8) / 16;
+    int w = font16x16_widths[c];
+    if (w <= 0) w = 8;
+    if (size == 16) return w;
+    int dw = (w * size + 8) / 16;
+    if (dw < 1) dw = 1;
+    return dw;
+}
+
+int font_get_string_width(const char *str, int size) {
+    if (!str) return 0;
+    int w = 0;
+    int space_w = (size * 7 + 8) / 16;
+    if (space_w < 4) space_w = 4;
+
+    while (*str) {
+        unsigned char c = (unsigned char)*str++;
+        if (c == ' ') {
+            w += space_w;
+        } else {
+            w += font_get_char_width(c, size) + 1;
+        }
+    }
+    return w;
+}
+
+static void font_draw_char_surface_clip(int x, int y, unsigned char c, uint32_t color,
+                                        uint32_t *buffer, int buf_w, int buf_h, int size,
+                                        int clip_x, int clip_y, int clip_w, int clip_h) {
+    if (!buffer) return;
+    uint8_t sr = (color >> 16) & 0xFF;
+    uint8_t sg = (color >> 8) & 0xFF;
+    uint8_t sb = color & 0xFF;
+
+    int min_x = (clip_x > 0) ? clip_x : 0;
+    int max_x = ((clip_x + clip_w) < buf_w) ? (clip_x + clip_w) : buf_w;
+    int min_y = (clip_y > 0) ? clip_y : 0;
+    int max_y = ((clip_y + clip_h) < buf_h) ? (clip_y + clip_h) : buf_h;
+
+    if (min_x >= max_x || min_y >= max_y) return;
+
+    int glyph_w = font16x16_widths[c];
+    if (glyph_w <= 0) glyph_w = 8;
+
+    if (size == 16) {
+        // Direct 1:1 razor-sharp glyph mapping bounded strictly by glyph width
+        for (int cy = 0; cy < 16; cy++) {
+            int py = y + cy;
+            if (py < min_y || py >= max_y) continue;
+            uint32_t *row = &buffer[py * buf_w];
+
+            for (int cx = 0; cx < glyph_w; cx++) {
+                int px = x + cx;
+                if (px < min_x || px >= max_x) continue;
+
+                uint8_t alpha = font16x16_aa[c][cy][cx];
+                if (alpha <= 4) continue;
+
+                if (alpha >= 250) {
+                    row[px] = 0xFF000000 | (sr << 16) | (sg << 8) | sb;
+                } else {
+                    uint32_t bg = row[px];
+                    uint8_t br = (bg >> 16) & 0xFF, bg_g = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+                    uint32_t nr = br + (((int)sr - (int)br) * alpha >> 8);
+                    uint32_t ng = bg_g + (((int)sg - (int)bg_g) * alpha >> 8);
+                    uint32_t nb = bb + (((int)sb - (int)bb) * alpha >> 8);
+                    row[px] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                }
+            }
+        }
+    } else {
+        // Bilinear sub-pixel interpolation from 16x16 master glyph bounded by scaled character width
+        int draw_w = (glyph_w * size + 8) / 16;
+        if (draw_w < 1) draw_w = 1;
+
+        for (int cy = 0; cy < size; cy++) {
+            int py = y + cy;
+            if (py < min_y || py >= max_y) continue;
+            uint32_t *row = &buffer[py * buf_w];
+
+            int src_y_fp = (cy * (16 << 8)) / size;
+            if (src_y_fp > (15 << 8)) src_y_fp = 15 << 8;
+            int sy = src_y_fp >> 8;
+            int fy = src_y_fp & 0xFF;
+
+            for (int cx = 0; cx < draw_w; cx++) {
+                int px = x + cx;
+                if (px < min_x || px >= max_x) continue;
+
+                int src_x_fp = (cx * (glyph_w << 8)) / draw_w;
+                if (src_x_fp > ((glyph_w - 1) << 8)) src_x_fp = (glyph_w - 1) << 8;
+                int sx = src_x_fp >> 8;
+                int fx = src_x_fp & 0xFF;
+
+                uint8_t a00 = font16x16_aa[c][sy][sx];
+                uint8_t a10 = (sx < 15) ? font16x16_aa[c][sy][sx + 1] : font16x16_aa[c][sy][15];
+                uint8_t a01 = (sy < 15) ? font16x16_aa[c][sy + 1][sx] : font16x16_aa[c][15][sx];
+                uint8_t a11 = (sx < 15 && sy < 15) ? font16x16_aa[c][sy + 1][sx + 1] : font16x16_aa[c][15][15];
+
+                int top = a00 + ((a10 - a00) * fx >> 8);
+                int bottom = a01 + ((a11 - a01) * fx >> 8);
+                int alpha = top + ((bottom - top) * fy >> 8);
+
+                if (alpha <= 4) continue;
+                if (alpha > 255) alpha = 255;
+
+                uint32_t bg = row[px];
+                uint8_t br = (bg >> 16) & 0xFF, bg_g = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+                uint32_t nr = br + (((int)sr - (int)br) * alpha >> 8);
+                uint32_t ng = bg_g + (((int)sg - (int)bg_g) * alpha >> 8);
+                uint32_t nb = bb + (((int)sb - (int)bb) * alpha >> 8);
+                row[px] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+}
+
+void font_draw_string_surface_clip(int x, int y, const char *str, uint32_t color,
+                                   uint32_t *buffer, int buf_w, int buf_h, int size,
+                                   int clip_x, int clip_y, int clip_w, int clip_h) {
+    if (!str || !buffer) return;
+    int cur_x = x;
+    int space_w = (size * 7 + 8) / 16;
+    if (space_w < 4) space_w = 4;
+
+    while (*str) {
+        unsigned char c = (unsigned char)*str++;
+        if (c == ' ') {
+            cur_x += space_w;
+            continue;
+        }
+        int cw = font_get_char_width(c, size);
+        font_draw_char_surface_clip(cur_x, y, c, color, buffer, buf_w, buf_h, size,
+                                    clip_x, clip_y, clip_w, clip_h);
+        cur_x += cw + 1;
+    }
+}
+
+void font_draw_string_surface(int x, int y, const char *str, uint32_t color,
+                              uint32_t *buffer, int buf_w, int buf_h, int size) {
+    font_draw_string_surface_clip(x, y, str, color, buffer, buf_w, buf_h, size,
+                                  0, 0, buf_w, buf_h);
+}
+
 // Use full ASCII set and ensure alignment
 const uint8_t font8x8_basic[256][8] __attribute__((aligned(16))) = {
     // 0x00 - Null

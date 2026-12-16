@@ -127,5 +127,28 @@ typedef struct {
 void acpi_init(void);
 void acpi_shutdown(void);
 void acpi_reboot(void);
+void acpi_discover_i2c_devices(void);
+int acpi_validate_madt(const madt_t *madt);
+uint32_t acpi_get_pm1a_cnt(void);
+
+#define MAX_ACPI_I2C_TPADS 4
+
+typedef struct {
+  void *handle;
+  uint8_t slave_addr;
+  uint8_t sta;
+  uint16_t desc_reg;
+  char name[8];
+  char hid[16];
+  char parent_name[8];
+  uint64_t parent_adr;
+} acpi_i2c_tpad_t;
+
+extern volatile int g_acpi_ctrl_count;
+extern volatile int g_acpi_tpad_count;
+extern volatile uint8_t g_acpi_tpad_addr;
+extern char g_acpi_tpad_name[8];
+extern char g_acpi_tpad_hid[16];
+extern acpi_i2c_tpad_t g_acpi_tpads_all[MAX_ACPI_I2C_TPADS];
 
 #endif // ACPI_H

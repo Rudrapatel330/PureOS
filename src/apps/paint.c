@@ -292,9 +292,7 @@ static void paint_on_scroll(void *win, int direction) {
   }
 
   if (paint_state.win)
-    paint_state.win->needs_redraw = 1;
-  extern int ui_dirty;
-  ui_dirty = 1;
+    WIN_DIRTY(paint_state.win);
 }
 
 void paint_open(const char *filename) {
@@ -362,12 +360,11 @@ void paint_draw_ui() {
   winmgr_fill_rect(w, 0, 62 + ribbon_h, w->width, 1, theme->border);
 
   // Tick active tool capsule
-  anim_tick(&paint_state.active_tool_x, 0.04f);
-  anim_tick(&paint_state.active_tool_y, 0.04f);
+  anim_tick(&paint_state.active_tool_x, 0.016f);
+  anim_tick(&paint_state.active_tool_y, 0.016f);
   if (paint_state.active_tool_x.active || paint_state.active_tool_y.active) {
       w->needs_redraw = 1;
-      extern int ui_dirty;
-      ui_dirty = 1;
+      WIN_DIRTY(w);
   }
   
   if (paint_state.active_tool_x.current_val > 0.0f) {
@@ -641,10 +638,14 @@ void paint_handle_mouse(window_t *w, int mx, int my, int buttons) {
   int rel_x = mx;
   int rel_y = my;
 
+  static int prev_paint_btn = 0;
+  int is_click = (buttons & 1) && !(prev_paint_btn & 1);
+  prev_paint_btn = buttons;
+
   if (paint_state.dialog_mode > 0) return; // Prevent interaction when dialog active
 
   // Top Ribbon Selection
-  if (rel_y >= 62 && rel_y <= 122 && (buttons & 1)) {
+  if (rel_y >= 62 && rel_y <= 122 && is_click) {
     // Tools (0-5)
     for (int i = 0; i < 6; i++) {
       int col = i % 3;
@@ -729,6 +730,7 @@ void paint_handle_mouse(window_t *w, int mx, int my, int buttons) {
       uint32_t col = (paint_state.current_tool == TOOL_ERASER) ? 0xFFFFFFFF : paint_state.current_color;
 
       if (!paint_state.is_drawing) {
+        if (!is_click) return;
         if (paint_state.current_tool == TOOL_FILL) {
             paint_flood_fill(cx, cy, paint_state.current_color);
             w->needs_redraw = 1;
@@ -804,6 +806,7 @@ void paint_init() {
   if (!paint_state.win)
     return;
   paint_state.win->app_type = 4; // Paint
+  winmgr_set_window_size_limits(paint_state.win, 540, 400, 0, 0);
   paint_state.current_color = 0xFF000000;
   paint_state.current_tool = TOOL_PENCIL;
   paint_state.brush_size = 3;

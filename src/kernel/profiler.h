@@ -9,5 +9,6 @@ void profiler_init(void);
 void profiler_sample(registers_t *regs);
 void profiler_dump(void);
 void profiler_enable(int enable);
+int profiler_is_enabled(void);
 
 #endif

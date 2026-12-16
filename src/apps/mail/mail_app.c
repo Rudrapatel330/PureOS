@@ -2,14 +2,18 @@
 #include "../../drivers/rtc.h"
 #include "../../fs/fs.h"
 #include "../../kernel/heap.h"
+#include "../../kernel/image.h"
 #include "../../kernel/mail_core.h"
 #include "../../kernel/string.h"
 #include "../../kernel/theme.h"
+#include "../../kernel/ui_layout.h"
 #include "../../kernel/window.h"
 #include "../../net/smtp.h"
 #include "mail.h"
 
 extern void print_serial(const char *str);
+extern void winmgr_draw_circle_solid(window_t *win, int cx, int cy,
+                                     int radius, uint32_t color);
 static void debug_print_int(int val) {
   char buf[12];
   k_itoa(val, buf);
@@ -19,8 +23,10 @@ static void debug_print_int(int val) {
 #define MAIL_SIDEBAR_WIDTH 260
 #define MAIL_LIST_WIDTH 340
 #define MAIL_ROW_HEIGHT 32
+#define MAIL_TITLEBAR_H 32
+#define MAIL_HEADER_H 64
 #define MAIL_TOOLBAR_H 36
-#define MAIL_SEARCH_H 30
+#define MAIL_PROFILE_SIZE 48
 
 // Folder selection: 0=Inbox, 1=Sent, 2=Trash
 static int selected_folder = 0;
@@ -34,6 +40,7 @@ static int mail_mouse_x = 0, mail_mouse_y = 0;
 #define MAIL_C_ACCENT 0xFF4A6CF7
 #define MAIL_C_BORDER 0xFF2A2D42
 #define MAIL_C_INPUT_BG 0xFF161929
+#define MAIL_C_SEARCH_BG 0xFF212325
 #define MAIL_C_TEXT 0xFFE0E0E0
 #define MAIL_C_TEXT_DIM 0xFF8890A8
 #define MAIL_C_TEXT_VDIM 0xFF5A6080
@@ -63,6 +70,126 @@ static animation_t msg_hover_anims[32];
 static animation_t row_swipe_x[32];
 static int mail_drag_start_mx = 0;
 static int mail_drag_idx = -1;
+
+// Profile avatar (loaded from /LOGO.PNG, scaled to MAIL_PROFILE_SIZE x MAIL_PROFILE_SIZE)
+static uint32_t avatar_pixels[MAIL_PROFILE_SIZE * MAIL_PROFILE_SIZE];
+static int avatar_loaded = 0;
+static int header_hamburger_hov = 0;
+static int header_search_hov = 0;
+static int header_profile_hov = 0;
+
+static void mail_app_load_avatar(void) {
+  const char *paths[] = {"/ICONS/LOGO.PNG", "LOGO.PNG", "/LOGO.PNG",
+                         "/icons/logo.png", "logo.png"};
+  file_entry_t *fe = NULL;
+  for (int i = 0; i < 5; i++) {
+    fe = fs_find(paths[i]);
+    if (fe)
+      break;
+  }
+  if (!fe)
+    return;
+
+  uint8_t *raw = (uint8_t *)kmalloc(fe->size + 16);
+  if (!raw)
+    return;
+  if (fs_read(fe->name, raw) <= 0) {
+    kfree(raw);
+    return;
+  }
+
+  int iw, ih, in;
+  uint32_t *pixels =
+      (uint32_t *)stbi_load_from_memory(raw, fe->size, &iw, &ih, &in, 4);
+  kfree(raw);
+  if (!pixels)
+    return;
+
+  for (int py = 0; py < MAIL_PROFILE_SIZE; py++) {
+    int sy0 = (py * ih) / MAIL_PROFILE_SIZE;
+    int sy1 = ((py + 1) * ih) / MAIL_PROFILE_SIZE;
+    if (sy1 <= sy0)
+      sy1 = sy0 + 1;
+    for (int px = 0; px < MAIL_PROFILE_SIZE; px++) {
+      int sx0 = (px * iw) / MAIL_PROFILE_SIZE;
+      int sx1 = ((px + 1) * iw) / MAIL_PROFILE_SIZE;
+      if (sx1 <= sx0)
+        sx1 = sx0 + 1;
+      uint32_t r_sum = 0, g_sum = 0, b_sum = 0, a_sum = 0, cnt = 0;
+      for (int sy = sy0; sy < sy1; sy++) {
+        for (int sx = sx0; sx < sx1; sx++) {
+          uint32_t p = pixels[sy * iw + sx];
+          uint8_t a = (p >> 24) & 0xFF;
+          if (a == 0)
+            continue;
+          r_sum += p & 0xFF;
+          g_sum += (p >> 8) & 0xFF;
+          b_sum += (p >> 16) & 0xFF;
+          a_sum += a;
+          cnt++;
+        }
+      }
+      if (cnt) {
+        avatar_pixels[py * MAIL_PROFILE_SIZE + px] =
+            ((a_sum / cnt) << 24) | ((r_sum / cnt) << 16) |
+            ((g_sum / cnt) << 8) | (b_sum / cnt);
+      } else {
+        avatar_pixels[py * MAIL_PROFILE_SIZE + px] = 0;
+      }
+    }
+  }
+  stbi_image_free(pixels);
+  avatar_loaded = 1;
+}
+
+static void mail_app_draw_profile_circle(window_t *win, int cx, int cy,
+                                         int radius, uint32_t border_color) {
+  winmgr_draw_circle_solid(win, cx, cy, radius, 0xFF161929);
+
+  if (avatar_loaded) {
+    int r2 = radius * radius;
+    for (int py = -radius; py <= radius; py++) {
+      for (int px = -radius; px <= radius; px++) {
+        if (px * px + py * py > r2)
+          continue;
+        int sx = ((px + radius) * MAIL_PROFILE_SIZE) / (radius * 2);
+        int sy = ((py + radius) * MAIL_PROFILE_SIZE) / (radius * 2);
+        if (sx < 0)
+          sx = 0;
+        if (sx >= MAIL_PROFILE_SIZE)
+          sx = MAIL_PROFILE_SIZE - 1;
+        if (sy < 0)
+          sy = 0;
+        if (sy >= MAIL_PROFILE_SIZE)
+          sy = MAIL_PROFILE_SIZE - 1;
+
+        uint32_t p = avatar_pixels[sy * MAIL_PROFILE_SIZE + sx];
+        uint8_t a = (p >> 24) & 0xFF;
+        if (a == 0)
+          continue;
+
+        int dx = cx + px;
+        int dy = cy + py;
+        if (dx < 0 || dx >= win->surface_w || dy < 0 || dy >= win->surface_h)
+          continue;
+        uint32_t *dst = &win->surface[dy * win->surface_w + dx];
+        if (a == 255) {
+          *dst = p;
+        } else {
+          uint32_t bg = *dst;
+          uint32_t inv = 255 - a;
+          uint32_t r = (((bg >> 16) & 0xFF) * inv + ((p >> 16) & 0xFF) * a) >> 8;
+          uint32_t g = (((bg >> 8) & 0xFF) * inv + ((p >> 8) & 0xFF) * a) >> 8;
+          uint32_t b = ((bg & 0xFF) * inv + (p & 0xFF) * a) >> 8;
+          *dst = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+      }
+    }
+  }
+
+  winmgr_draw_rounded_rect_ex(win, cx - radius, cy - radius, radius * 2,
+                              radius * 2, 0x00000000, 1, border_color, radius);
+}
 
 void mail_app_refresh_accounts() {
   account_count = 0;
@@ -206,37 +333,100 @@ void mail_app_draw(window_t *win) {
     return;
 
   (void)theme_get(); // Keep include valid
-  int tb_y = 24;     // Below titlebar
+  int tb_y = MAIL_TITLEBAR_H; // Below OS titlebar
 
   // === FULL BACKGROUND ===
   winmgr_fill_rect(win, 0, tb_y, win->width, win->height - tb_y,
                    MAIL_C_DARK_BG);
 
-  // === 1. TOOLBAR ===
-  winmgr_fill_rect(win, 0, tb_y, win->width, MAIL_TOOLBAR_H, 0xFF0F1120);
-  winmgr_fill_rect(win, 0, tb_y + MAIL_TOOLBAR_H, win->width, 1, MAIL_C_BORDER);
+  // === 1. HEADER BAR (64px, broad) ===
+  winmgr_fill_rect(win, 0, tb_y, win->width, MAIL_HEADER_H, 0xFF0F1120);
+  winmgr_fill_rect(win, 0, tb_y + MAIL_HEADER_H, win->width, 1, MAIL_C_BORDER);
+
+  int header_cy = tb_y + MAIL_HEADER_H / 2;
+
+  // Hamburger menu icon (3 lines) with padding
+  int hb_x = 16;
+  int hb_hov = (mail_mouse_x >= hb_x - 6 && mail_mouse_x <= hb_x + 30 &&
+                mail_mouse_y >= header_cy - 16 && mail_mouse_y <= header_cy + 16);
+  header_hamburger_hov = hb_hov;
+  if (hb_hov) {
+    winmgr_fill_rect(win, hb_x - 6, header_cy - 16, 32, 32, MAIL_C_CARD_HOVER);
+  }
+  winmgr_fill_rect(win, hb_x, header_cy - 8, 20, 2, MAIL_C_TEXT);
+  winmgr_fill_rect(win, hb_x, header_cy - 1, 20, 2, MAIL_C_TEXT);
+  winmgr_fill_rect(win, hb_x, header_cy + 6, 20, 2, MAIL_C_TEXT);
+
+  // "MAIL" text next to the icon with padding
+  int mail_text_x = hb_x + 26;
+  int fs = ui_get_font_scale();
+  ui_draw_text_scaled(win, mail_text_x, header_cy - (fs + 2) / 2, "MAIL",
+                      MAIL_C_TEXT, fs + 2);
+
+  // 25px right padding after icon + text group
+  int group_right = mail_text_x + ui_measure_text_width("MAIL", fs + 2) + 25;
+
+  // Profile circle at far right (medium sized, with border)
+  int prof_size = MAIL_PROFILE_SIZE;
+  int prof_right_margin = 16;
+  int prof_cx = win->width - prof_right_margin - prof_size / 2;
+  int prof_cy = header_cy;
+  int prof_hov = (mail_mouse_x >= prof_cx - prof_size / 2 - 4 &&
+                  mail_mouse_x <= prof_cx + prof_size / 2 + 4 &&
+                  mail_mouse_y >= prof_cy - prof_size / 2 - 4 &&
+                  mail_mouse_y <= prof_cy + prof_size / 2 + 4);
+  header_profile_hov = prof_hov;
+  uint32_t prof_border = prof_hov ? 0xFFFFFFFF : MAIL_C_ACCENT;
+  mail_app_draw_profile_circle(win, prof_cx, prof_cy, prof_size / 2,
+                               prof_border);
+
+  // Search bar: 10px left padding, 16px right padding, rounded, broad
+  int search_left = group_right + 10;
+  int search_right = prof_cx - prof_size / 2 - 16;
+  if (search_right < search_left + 80)
+    search_right = search_left + 80;
+  int search_w = search_right - search_left;
+  int search_h = 42;
+  int search_y = header_cy - search_h / 2;
+  int search_hov = (mail_mouse_x >= search_left - 4 &&
+                    mail_mouse_x <= search_right + 4 &&
+                    mail_mouse_y >= search_y - 4 &&
+                    mail_mouse_y <= search_y + search_h + 4);
+  header_search_hov = search_hov;
+  winmgr_draw_rounded_rect_ex(win, search_left, search_y, search_w, search_h,
+                              MAIL_C_SEARCH_BG, 1,
+                              search_hov ? MAIL_C_ACCENT : MAIL_C_BORDER, 10);
+  winmgr_draw_text(win, search_left + 12, search_y + 13, "Search mail...",
+                   MAIL_C_TEXT_VDIM);
+
+  int toolbar_y = tb_y + MAIL_HEADER_H;
+  int content_y = toolbar_y + MAIL_TOOLBAR_H + 1;
+
+  // === TOOLBAR ===
+  winmgr_fill_rect(win, 0, toolbar_y, win->width, MAIL_TOOLBAR_H, 0xFF0F1120);
+  winmgr_fill_rect(win, 0, toolbar_y + MAIL_TOOLBAR_H, win->width, 1,
+                   MAIL_C_BORDER);
 
   // Sync button
   int sync_hov = (mail_mouse_x >= 12 && mail_mouse_x <= 82 &&
-                  mail_mouse_y >= tb_y + 6 && mail_mouse_y <= tb_y + 30);
-  winmgr_fill_rect(win, 12, tb_y + 6, 70, 24,
+                  mail_mouse_y >= toolbar_y + 6 && mail_mouse_y <= toolbar_y + 30);
+  winmgr_fill_rect(win, 12, toolbar_y + 6, 70, 24,
                    sync_hov ? MAIL_C_CARD_HOVER : 0x00000000);
-  winmgr_draw_text(win, 22, tb_y + 11, "Sync", MAIL_C_TEXT);
+  winmgr_draw_text(win, 22, toolbar_y + 11, "Sync", MAIL_C_TEXT);
 
   // Compose button
   int comp_hov = (mail_mouse_x >= 90 && mail_mouse_x <= 180 &&
-                  mail_mouse_y >= tb_y + 6 && mail_mouse_y <= tb_y + 30);
-  winmgr_fill_rect(win, 90, tb_y + 6, 90, 24,
+                  mail_mouse_y >= toolbar_y + 6 && mail_mouse_y <= toolbar_y + 30);
+  winmgr_fill_rect(win, 90, toolbar_y + 6, 90, 24,
                    compose_mode ? MAIL_C_ACCENT
                                 : (comp_hov ? MAIL_C_CARD_HOVER : 0x00000000));
-  winmgr_draw_text(win, 100, tb_y + 11, "Compose",
+  winmgr_draw_text(win, 100, toolbar_y + 11, "Compose",
                    compose_mode ? 0xFFFFFFFF : MAIL_C_TEXT);
 
   // Status text (right side)
-  winmgr_draw_text(win, win->width - 120, tb_y + 11, status_text,
+  winmgr_draw_text(win, win->width - 120, toolbar_y + 11, status_text,
                    MAIL_C_TEXT_DIM);
 
-  int content_y = tb_y + MAIL_TOOLBAR_H + 1;
   int content_h = win->height - content_y;
 
   // === 2. SIDEBAR ===
@@ -307,7 +497,12 @@ void mail_app_draw(window_t *win) {
                      MAIL_C_INPUT_BG);
     winmgr_fill_rect(win, list_x + 70, cf_y + 25, win->width - list_x - 90, 1,
                      to_bc);
-    winmgr_draw_text(win, list_x + 75, cf_y + 7, compose_to, MAIL_C_TEXT);
+    winmgr_draw_text_mono(win, list_x + 75, cf_y + 7, compose_to, MAIL_C_TEXT);
+    extern uint32_t get_timer_ticks(void);
+    if (compose_field == 0 && (get_timer_ticks() / 20) % 2 == 0) {
+      int cur_x = list_x + 75 + winmgr_measure_text_mono(compose_to);
+      winmgr_fill_rect(win, cur_x, cf_y + 5, 2, 16, MAIL_C_TEXT);
+    }
 
     cf_y += 38;
     // Subject field
@@ -317,7 +512,11 @@ void mail_app_draw(window_t *win) {
                      MAIL_C_INPUT_BG);
     winmgr_fill_rect(win, list_x + 70, cf_y + 25, win->width - list_x - 90, 1,
                      su_bc);
-    winmgr_draw_text(win, list_x + 75, cf_y + 7, compose_subject, MAIL_C_TEXT);
+    winmgr_draw_text_mono(win, list_x + 75, cf_y + 7, compose_subject, MAIL_C_TEXT);
+    if (compose_field == 1 && (get_timer_ticks() / 20) % 2 == 0) {
+      int cur_x = list_x + 75 + winmgr_measure_text_mono(compose_subject);
+      winmgr_fill_rect(win, cur_x, cf_y + 5, 2, 16, MAIL_C_TEXT);
+    }
 
     cf_y += 38;
     winmgr_fill_rect(win, list_x, cf_y, win->width - list_x, 1, MAIL_C_BORDER);
@@ -329,7 +528,11 @@ void mail_app_draw(window_t *win) {
                      win->height - cf_y - 60, MAIL_C_INPUT_BG);
     winmgr_fill_rect(win, list_x + 15, win->height - 62,
                      win->width - list_x - 30, 1, bo_bc);
-    winmgr_draw_text(win, list_x + 20, cf_y + 8, compose_body, MAIL_C_TEXT);
+    winmgr_draw_text_mono(win, list_x + 20, cf_y + 8, compose_body, MAIL_C_TEXT);
+    if (compose_field == 2 && (get_timer_ticks() / 20) % 2 == 0) {
+      int cur_x = list_x + 20 + winmgr_measure_text_mono(compose_body);
+      winmgr_fill_rect(win, cur_x, cf_y + 6, 2, 16, MAIL_C_TEXT);
+    }
 
     winmgr_draw_text(win, list_x + 15, win->height - 50,
                      "Tab=Next  Backspace=Del", MAIL_C_TEXT_VDIM);
@@ -346,17 +549,8 @@ void mail_app_draw(window_t *win) {
   winmgr_fill_rect(win, list_x + MAIL_LIST_WIDTH, content_y, 1, content_h,
                    MAIL_C_BORDER);
 
-  // Search bar
-  int search_y = content_y + 8;
-  winmgr_fill_rect(win, list_x + 10, search_y, MAIL_LIST_WIDTH - 20,
-                   MAIL_SEARCH_H, MAIL_C_INPUT_BG);
-  winmgr_fill_rect(win, list_x + 10, search_y, MAIL_LIST_WIDTH - 20,
-                   MAIL_SEARCH_H, MAIL_C_BORDER);
-  winmgr_draw_text(win, list_x + 18, search_y + 8, "Search mail...",
-                   MAIL_C_TEXT_VDIM);
-
   // Message cards
-  int msg_y = search_y + MAIL_SEARCH_H + 10;
+  int msg_y = content_y + 8;
   int card_w = MAIL_LIST_WIDTH - 16;
   int max_sender_ch = (card_w - 90) / 8; // Leave room for date
   if (max_sender_ch > 40)
@@ -379,11 +573,10 @@ void mail_app_draw(window_t *win) {
     if (!msg_hover_anims[i].active && msg_hover_anims[i].current_val != (mhov ? 1.0f : 0.0f)) {
         anim_start(&msg_hover_anims[i], msg_hover_anims[i].current_val, mhov ? 1.0f : 0.0f, 0.2f, EASE_LINEAR);
     }
-    anim_tick(&msg_hover_anims[i], 0.04f);
+    anim_tick(&msg_hover_anims[i], 0.016f);
     if (msg_hover_anims[i].active) {
         win->needs_redraw = 1;
-        extern int ui_dirty;
-        ui_dirty = 1;
+        WIN_DIRTY(win);
     }
     
     float p = msg_hover_anims[i].current_val;
@@ -402,11 +595,10 @@ void mail_app_draw(window_t *win) {
         card_bg = 0xFF000000 | (r << 16) | (g << 8) | b;
     }
     
-    anim_tick(&row_swipe_x[i], 0.04f);
+    anim_tick(&row_swipe_x[i], 0.016f);
     if (row_swipe_x[i].active) {
         win->needs_redraw = 1;
-        extern int ui_dirty;
-        ui_dirty = 1;
+        WIN_DIRTY(win);
     }
     
     int swipe_offset = (int)row_swipe_x[i].current_val;
@@ -540,10 +732,49 @@ void mail_app_draw(window_t *win) {
 }
 
 void mail_app_on_mouse(window_t *win, int mx, int my, int buttons) {
-  // Track mouse for hover effects
-  if (mail_mouse_x != mx || mail_mouse_y != my) {
-    mail_mouse_x = mx;
-    mail_mouse_y = my;
+  static int prev_mail_btn = 0;
+  int is_click = (buttons & 1) && !(prev_mail_btn & 1);
+  prev_mail_btn = buttons;
+
+  // Track mouse and check if any hover boundary was crossed
+  int prev_x = mail_mouse_x;
+  int prev_y = mail_mouse_y;
+  mail_mouse_x = mx;
+  mail_mouse_y = my;
+
+  int hov_tb_y = MAIL_TITLEBAR_H;
+  int header_cy = hov_tb_y + MAIL_HEADER_H / 2;
+  int hb_x = 16;
+  int old_hb = (prev_x >= hb_x - 6 && prev_x <= hb_x + 30 && prev_y >= header_cy - 16 && prev_y <= header_cy + 16);
+  int new_hb = (mx >= hb_x - 6 && mx <= hb_x + 30 && my >= header_cy - 16 && my <= header_cy + 16);
+
+  int prof_cx = win->width - 16 - MAIL_PROFILE_SIZE / 2;
+  int prof_cy = header_cy;
+  int old_prof = (prev_x >= prof_cx - 28 && prev_x <= prof_cx + 28 && prev_y >= prof_cy - 28 && prev_y <= prof_cy + 28);
+  int new_prof = (mx >= prof_cx - 28 && mx <= prof_cx + 28 && my >= prof_cy - 28 && my <= prof_cy + 28);
+
+  int hov_toolbar_y = hov_tb_y + MAIL_HEADER_H;
+  int old_sync = (prev_x >= 12 && prev_x <= 82 && prev_y >= hov_toolbar_y + 6 && prev_y <= hov_toolbar_y + 30);
+  int new_sync = (mx >= 12 && mx <= 82 && my >= hov_toolbar_y + 6 && my <= hov_toolbar_y + 30);
+
+  int old_comp = (prev_x >= 90 && prev_x <= 180 && prev_y >= hov_toolbar_y + 6 && prev_y <= hov_toolbar_y + 30);
+  int new_comp = (mx >= 90 && mx <= 180 && my >= hov_toolbar_y + 6 && my <= hov_toolbar_y + 30);
+
+  int hov_list_x = MAIL_SIDEBAR_WIDTH + 1;
+  int hov_content_y = hov_toolbar_y + MAIL_TOOLBAR_H + 1;
+  int msg_y = hov_content_y + 8;
+  int old_card = -1, new_card = -1;
+  if (prev_x >= hov_list_x + 8 && prev_x < hov_list_x + MAIL_LIST_WIDTH - 8 && prev_y >= msg_y) {
+    int idx = (prev_y - msg_y) / (70 + 8);
+    if (idx >= 0 && idx < msg_count && (prev_y - msg_y) % (70 + 8) < 70) old_card = idx;
+  }
+  if (mx >= hov_list_x + 8 && mx < hov_list_x + MAIL_LIST_WIDTH - 8 && my >= msg_y) {
+    int idx = (my - msg_y) / (70 + 8);
+    if (idx >= 0 && idx < msg_count && (my - msg_y) % (70 + 8) < 70) new_card = idx;
+  }
+
+  if (old_hb != new_hb || old_prof != new_prof || old_sync != new_sync ||
+      old_comp != new_comp || old_card != new_card) {
     win->needs_redraw = 1;
   }
 
@@ -575,24 +806,27 @@ void mail_app_on_mouse(window_t *win, int mx, int my, int buttons) {
       return;
   }
 
+  if (!is_click) return;
+
   print_serial("MAIL: Mouse down at ");
   debug_print_int(mx);
   print_serial(",");
   debug_print_int(my);
   print_serial("\n");
 
-  int tb_y = 24;
-  int content_y = tb_y + MAIL_TOOLBAR_H + 1;
+  int tb_y = MAIL_TITLEBAR_H;
+  int toolbar_y = tb_y + MAIL_HEADER_H;
+  int content_y = toolbar_y + MAIL_TOOLBAR_H + 1;
 
-  // Toolbar Sync (new position)
-  if (mx >= 12 && mx <= 82 && my >= tb_y + 6 && my <= tb_y + 30) {
+  // Toolbar Sync
+  if (mx >= 12 && mx <= 82 && my >= toolbar_y + 6 && my <= toolbar_y + 30) {
     print_serial("MAIL: Sync button clicked\n");
     mail_app_sync();
     return;
   }
 
-  // Toolbar Compose (new position)
-  if (mx >= 90 && mx <= 180 && my >= tb_y + 6 && my <= tb_y + 30) {
+  // Toolbar Compose
+  if (mx >= 90 && mx <= 180 && my >= toolbar_y + 6 && my <= toolbar_y + 30) {
     print_serial("MAIL: Compose button clicked\n");
     compose_mode = !compose_mode;
     win->needs_redraw = 1;
@@ -695,8 +929,7 @@ void mail_app_on_mouse(window_t *win, int mx, int my, int buttons) {
 
   // Message List
   int list_x = MAIL_SIDEBAR_WIDTH + 1;
-  int search_y = content_y + 8;
-  int msg_start_y = search_y + MAIL_SEARCH_H + 10;
+  int msg_start_y = content_y + 8;
   int card_h = 70;
   if (mx >= list_x && mx <= list_x + MAIL_LIST_WIDTH && my >= msg_start_y &&
       my < win->height) {
@@ -785,6 +1018,7 @@ void mail_app_init() {
   mail_win->on_key = (void (*)(void *, int, char))mail_app_on_key;
   mail_win->app_type = 13;
   mail_win->owner_pid = 1; // FORCE KERNEL OWNER to ensure callbacks are used
+  winmgr_set_window_size_limits(mail_win, 640, 420, 0, 0);
 
   strcpy(compose_to, "recipient@example.com");
   strcpy(compose_subject, "Draft from PureOS");
@@ -792,6 +1026,7 @@ void mail_app_init() {
 
   mail_storage_init(
       "rudraptl2611@gmail.com"); // Ensure at least one account exists
+  mail_app_load_avatar();
   mail_app_refresh_accounts();
   if (account_count > 0) {
     selected_account_idx = 0;

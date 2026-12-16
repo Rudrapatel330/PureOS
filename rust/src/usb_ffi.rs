@@ -78,3 +78,52 @@ extern "C" {
     pub fn pci_config_write_word(bus: u8, slot: u8, func: u8, offset: u8, data: u16);
     pub fn pci_config_write_dword(bus: u8, slot: u8, func: u8, offset: u8, data: u32);
 }
+
+#[no_mangle]
+pub extern "C" fn xhci_mtp_is_connected() -> i32 {
+    unsafe { crate::xhci::xhci_mtp_is_connected() }
+}
+
+#[no_mangle]
+pub extern "C" fn xhci_mtp_write(data: *const u8, len: u32) -> i32 {
+    unsafe { crate::xhci::xhci_mtp_write(data, len) }
+}
+
+#[no_mangle]
+pub extern "C" fn xhci_mtp_read(buffer: *mut u8, max_len: u32) -> i32 {
+    unsafe { crate::xhci::xhci_mtp_read(buffer, max_len) }
+}
+
+#[no_mangle]
+pub extern "C" fn xhci_mtp_read_timeout(buffer: *mut u8, max_len: u32, timeout_ms: u32) -> i32 {
+    unsafe { crate::xhci::xhci_mtp_read_timeout(buffer, max_len, timeout_ms) }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_xhci_poll_hotplug_ffi() -> i32 {
+    unsafe { crate::xhci::rust_xhci_poll_hotplug() }
+}
+
+#[no_mangle]
+pub extern "C" fn xhci_bt_is_present() -> i32 {
+    unsafe { crate::xhci::xhci_bt_is_present() }
+}
+
+#[no_mangle]
+pub extern "C" fn xhci_bt_send_cmd(opcode: u16, params: *const u8, param_len: u8) -> i32 {
+    unsafe { crate::xhci::xhci_bt_send_cmd(opcode, params, param_len) }
+}
+
+#[no_mangle]
+pub extern "C" fn xhci_bt_poll_event(buf: *mut u8, max_len: u32) -> i32 {
+    unsafe { crate::xhci::xhci_bt_poll_event(buf, max_len) }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_xhci_validate_config_desc(buf: *const u8, len: u32) -> i32 {
+    unsafe {
+        if crate::xhci::validate_config_desc_buffer(buf, len as usize) { 1 } else { 0 }
+    }
+}
+
+

@@ -24,6 +24,9 @@ int ttf_load_font(const uint8_t *data, int data_len, int font_slot);
 // Load the embedded browser font (NotoSans-Regular.otf)
 int ttf_load_browser_font(void);
 
+// Load the embedded FontAwesome icon font (fa-solid-900.ttf)
+int ttf_load_icon_font(void);
+
 // Get the default font slot (-1 if not loaded)
 int ttf_get_default_font(void);
 
@@ -46,5 +49,33 @@ void ttf_draw_text(void *win, int font_slot, int x, int y,
 
 // Measure text using default browser font
 int ttf_measure_text(const char *text, int font_size);
+
+// Measure text with explicit font size
+int ttf_text_width_size(int font_slot, float font_size, const char *text);
+
+// Measure text with explicit font size and bold style
+int ttf_text_width_size_style(int font_slot, float font_size, const char *text, int bold);
+
+// Render text with explicit font size
+void ttf_draw_text_size(void *win, int font_slot, float font_size, int x, int y,
+                        const char *text, uint32_t color);
+
+// Render text with explicit font size and bold style
+void ttf_draw_text_size_style(void *win, int font_slot, float font_size, int x, int y,
+                              const char *text, uint32_t color, int bold);
+
+// Render clipped text with explicit bold style
+void ttf_render_text_clipped_style(int font_slot, const char *text, int x, int y,
+                                   uint32_t *buffer, int buf_w, int buf_h, int min_y,
+                                   uint32_t color, int bold);
+
+// True Monospace support for uniform character spacing across typing environments
+int ttf_get_mono_cell_width(int font_slot, float font_size);
+int ttf_text_width_mono(const char *text, float font_size);
+void ttf_render_text_mono_clipped_style(int font_slot, const char *text, int x, int y,
+                                        uint32_t *buffer, int buf_w, int buf_h, int min_y,
+                                        uint32_t color, int bold);
+void ttf_draw_text_mono_size_style(void *win, int font_slot, float font_size, int x, int y,
+                                   const char *text, uint32_t color, int bold);
 
 #endif

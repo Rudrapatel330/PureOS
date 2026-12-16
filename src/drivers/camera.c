@@ -26,6 +26,12 @@ void camera_init(void) {
 void camera_update(void) {
     if (!camera_ctx || !camera_ctx->is_active) return;
 
+    // Skip the test-pattern work when there is no real camera feed and no open
+    // Camera window to display it. The 160x120 per-pixel rainbow was previously
+    // regenerated on every update call even when completely invisible.
+    extern int camera_app_visible;
+    if (!uvc_is_streaming && !camera_app_visible) return;
+
     // If we have a real UVC camera, let it handle the frame buffer
     if (uvc_is_streaming) {
         static int live_feed_logged = 0;

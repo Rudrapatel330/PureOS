@@ -1,0 +1,52 @@
+PUREPOINT_V1
+SLIDES 6
+SLIDE 4279769115 6
+ELEM 0 80 180 840 90 4294967295 2 SMART INDIA HACKATHON 2025
+ELEM 1 80 290 840 50 4291970854 1 Problem Statement: SIH26103 - Project Insight
+ELEM 3 80 360 240 6 4291970854 0 
+ELEM 2 80 390 840 45 4293190887 0 Theme: Smart Automation | PS Category: Software
+ELEM 2 80 445 840 45 4293190887 0 Team Name: VultureX | Integrated Monitoring Platform
+ELEM 5 80 530 840 90 4285624698 0 MoSPI National Infrastructure Project Monitoring Solution
+SLIDE 4279179050 8
+ELEM 0 60 60 880 80 4281908728 2 PAIMANA AI - Proposed Solution
+ELEM 1 60 140 880 45 4291970854 1 Predictive Intelligence & Early Warning System
+ELEM 2 60 205 880 40 4294047225 0 * Predicts cost overrun probability for 2,047+ infrastructure projects
+ELEM 2 60 255 880 40 4294047225 0 * Predicts time overrun probability with estimated delay in months
+ELEM 2 60 305 880 40 4294047225 0 * Generates real-time risk scores (0-100 scale) for every project
+ELEM 2 60 355 880 40 4294047225 0 * Creates early warning alerts with actionable recommendations
+ELEM 2 60 405 880 40 4294047225 0 * XGBoost ML Model achieving 94.5% accuracy (F1=0.865)
+ELEM 5 60 480 880 80 4287931320 0 Transforms reporting into foresight - Rs. 42+ lakh crore portfolio risk mitigation
+SLIDE 4280164906 8
+ELEM 0 60 60 880 80 4283096704 2 Technical Approach & Architecture
+ELEM 1 60 140 880 45 4287931320 1 End-to-End ML Pipeline & Natural Language Flow
+ELEM 2 60 205 880 40 4293060848 0 * Browser Dashboard with plain English natural language queries
+ELEM 2 60 255 880 40 4293060848 0 * 9 CUF input fields: cost, progress, duration, ministry, etc.
+ELEM 2 60 305 880 40 4293060848 0 * 2,047-project PAIMANA database integration
+ELEM 2 60 355 880 40 4293060848 0 * XGBoost processes 24 engineered features (13 CUF + 11 temporal)
+ELEM 2 60 405 880 40 4293060848 0 * Groq LLM (Llama 3.3 70B) fetches contextual project intelligence
+ELEM 5 60 480 880 80 4287033260 0 Live dashboard shows Risk Score, Overrun Probabilities & Delay Alerts
+SLIDE 4280031511 7
+ELEM 0 60 60 880 80 4294688548 2 Feasibility & Viability Analysis
+ELEM 1 60 140 880 45 4292138200 1 Technical, Operational, and Financial Readiness
+ELEM 2 60 205 880 40 4294178038 0 * Technical: Working XGBoost model (F1=0.865) with 24 engineered features
+ELEM 2 60 255 880 40 4294178038 0 * Operational: Web dashboard with 5 interactive pages, zero complex setup
+ELEM 2 60 305 880 40 4294178038 0 * Financial: Zero licensing costs with open-source Python / ML stack
+ELEM 2 60 355 880 40 4294178038 0 * Data Integrity: 2,047 projects across 17 ministries, 80/20 train-test split
+ELEM 2 60 405 880 40 4294178038 0 * System Integration: REST API endpoints with seamless frontend flow
+SLIDE 4279179050 7
+ELEM 0 60 60 880 80 4281908728 2 Impact & Societal Benefits
+ELEM 1 60 140 880 45 4291970854 1 Preventing Delays & Optimizing National Spending
+ELEM 2 60 205 880 40 4294047225 0 * Social: Better infrastructure oversight and spending transparency
+ELEM 2 60 255 880 40 4294047225 0 * Economic: Prevents cost overruns across Rs. 42+ lakh crore portfolio
+ELEM 2 60 305 880 40 4294047225 0 * Environmental: 100% paperless digital monitoring dashboard
+ELEM 2 60 355 880 40 4294047225 0 * Operational: 3,888 early warning alerts across 4 risk categories
+ELEM 2 60 405 880 40 4294047225 0 * Governance: MoSPI decision support with predictive policy making
+SLIDE 4279769115 8
+ELEM 0 60 60 880 80 4289170426 2 Research & References
+ELEM 1 60 140 880 45 4287931320 1 Key Literature and Technology Standards
+ELEM 2 60 200 880 38 4293060848 0 1. XGBoost Documentation - Gradient Boosting Framework (xgboost.ai)
+ELEM 2 60 245 880 38 4293060848 0 2. PAIMANA Portal - MoSPI Infrastructure Data (paimana.gov.in)
+ELEM 2 60 290 880 38 4293060848 0 3. scikit-learn ML Pipeline Documentation (scikit-learn.org)
+ELEM 2 60 335 880 38 4293060848 0 4. FastAPI REST Framework & React 19 Frontend
+ELEM 2 60 380 880 38 4293060848 0 5. NIST Risk Management Framework & ISO 21500 Guidelines
+ELEM 2 60 425 880 38 4293060848 0 6. IEEE Predictive Analytics in Infrastructure Management

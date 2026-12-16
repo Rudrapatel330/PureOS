@@ -262,7 +262,7 @@ pub extern "C" fn heap_init() {
 
 #[inline(always)]
 fn kmalloc_internal(size: usize) -> *mut u8 {
-    if size == 0 {
+    if size == 0 || size > HEAP_SIZE {
         return core::ptr::null_mut();
     }
 
@@ -343,6 +343,13 @@ fn kfree_internal(ptr: *mut u8) {
         }
 
         let b = ptr.sub(core::mem::size_of::<Block>()) as *mut Block;
+        if !is_heap_ptr(b as *const u8) {
+            serial_print("HEAP: kfree bad block ptr\n");
+            return;
+        }
+
+        let _guard = HEAP_LOCK.lock();
+
         if (*b).magic != BLOCK_MAGIC_USED && (*b).magic != BLOCK_MAGIC_FREE {
             serial_print("HEAP: kfree invalid magic\n");
             return;
@@ -358,8 +365,6 @@ fn kfree_internal(ptr: *mut u8) {
             serial_print("HEAP: kfree canary bad\n");
             return;
         }
-
-        let _guard = HEAP_LOCK.lock();
 
         HEAP_USED_BYTES -= (*b).size as u32 + core::mem::size_of::<Block>() as u32;
         (*b).magic = BLOCK_MAGIC_FREE;
@@ -403,6 +408,9 @@ pub extern "C" fn kfree(ptr: *mut u8) {
 
 #[no_mangle]
 pub extern "C" fn kmalloc_ap(size: usize, phys: *mut u32) -> *mut u8 {
+    if size > HEAP_SIZE {
+        return core::ptr::null_mut();
+    }
     let ptr = kmalloc_internal(size + 4096);
     if ptr.is_null() {
         return core::ptr::null_mut();
@@ -426,12 +434,16 @@ pub extern "C" fn krealloc(ptr: *mut u8, size: usize) -> *mut u8 {
         return core::ptr::null_mut();
     }
 
+    if size > HEAP_SIZE || !is_heap_ptr(ptr) {
+        return core::ptr::null_mut();
+    }
+
     let old_size: usize;
     {
         let _guard = HEAP_LOCK.lock();
         unsafe {
             let block = (ptr as *mut u8).sub(core::mem::size_of::<Block>()) as *mut Block;
-            if !block_valid(block) {
+            if !is_heap_ptr(block as *const u8) || !block_valid(block) {
                 serial_print("HEAP: krealloc on corrupted block!\n");
                 return core::ptr::null_mut();
             }
@@ -471,7 +483,10 @@ pub extern "C" fn realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
 
 #[no_mangle]
 pub extern "C" fn calloc(nmemb: usize, size: usize) -> *mut u8 {
-    let total = nmemb * size;
+    let total = match nmemb.checked_mul(size) {
+        Some(t) => t,
+        None => return core::ptr::null_mut(),
+    };
     let ptr = kmalloc_internal(total);
     if !ptr.is_null() {
         unsafe {

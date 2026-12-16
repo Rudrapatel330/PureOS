@@ -4,7 +4,7 @@
 #include "../kernel/string.h"
 #include "../kernel/theme.h"
 #include "../net/net.h"
-#include "../drivers/ac97.h"
+#include "../drivers/sound/audio.h"
 #include "../lib/speexdsp/include/speex/speex_echo.h"
 #include "../lib/speexdsp/include/speex/speex_preprocess.h"
 #include "contacts.h"
@@ -278,7 +278,7 @@ static void phone_draw(window_t *win) {
     
     int num_len = strlen(s->target_username);
     if (num_len > 0) {
-        winmgr_draw_text(win, 650, 120, s->target_username, 0xFFFFFFFF);
+        winmgr_draw_text_mono(win, 650, 120, s->target_username, 0xFFFFFFFF);
         winmgr_draw_text(win, 850, 120, "X", 0xFF868C96);
     }
     
@@ -374,13 +374,13 @@ static void phone_process_packet(window_t* win, const char* json) {
     } else if (strstr(json, "\"type\":\"call_accept\"")) {
         if (s->state == CALL_STATE_CALLING) {
             s->state = CALL_STATE_INCALL;
-            ac97_start_capture(NULL, 0);
+            audio_start_capture(NULL, 0);
             phone_init_aec(s);
         }
     } else if (strstr(json, "\"type\":\"call_reject\"") || strstr(json, "\"type\":\"call_end\"")) {
         s->state = CALL_STATE_IDLE;
-        ac97_stop_capture();
-        ac97_stop_playback();
+        audio_stop_capture();
+        audio_stop_playback();
         phone_destroy_aec(s);
     } else if (strstr(json, "\"type\":\"audio\"")) {
         if (s->state == CALL_STATE_INCALL) {
@@ -403,7 +403,7 @@ static void phone_process_packet(window_t* win, const char* json) {
                             s->rx_stereo_buf[i * 2] = sample;
                             s->rx_stereo_buf[i * 2 + 1] = sample;
                         }
-                        ac97_stream_pcm((uint8_t*)s->rx_stereo_buf, mono_samples * 4, 48000, 16, 2);
+                        audio_stream_pcm((uint8_t*)s->rx_stereo_buf, mono_samples * 4, 48000, 16, 2);
                     }
                 }
             }
@@ -531,7 +531,7 @@ void phone_update(void *w) {
                                 s->rx_stereo_buf[i * 2] = sample;
                                 s->rx_stereo_buf[i * 2 + 1] = sample;
                             }
-                            ac97_stream_pcm((uint8_t*)s->rx_stereo_buf, mono_samples * 4, 48000, 16, 2);
+                            audio_stream_pcm((uint8_t*)s->rx_stereo_buf, mono_samples * 4, 48000, 16, 2);
                         }
                         // Reset buffer for next packet
                         s->rx_json_len = 0;
@@ -543,7 +543,7 @@ void phone_update(void *w) {
             // 4. Send all available mic chunks
             if (s->state == CALL_STATE_INCALL) {
                 while (1) {
-                    int r_mic = ac97_read_capture(s->mic_buf, 1024);
+                    int r_mic = audio_read_capture(s->mic_buf, 1024);
                     if (r_mic <= 0) break;
                     
                     activity = 1;
@@ -675,8 +675,8 @@ static void phone_on_mouse(void *w, int x, int y, int buttons) {
                 strcat(packet, "\"}");
                 phone_send_json(s, packet);
                 s->state = CALL_STATE_IDLE;
-                ac97_stop_capture();
-                ac97_stop_playback();
+                audio_stop_capture();
+                audio_stop_playback();
                 phone_destroy_aec(s);
                 win->needs_redraw = 1;
             }
@@ -688,7 +688,7 @@ static void phone_on_mouse(void *w, int x, int y, int buttons) {
                 strcat(packet, "\"}");
                 phone_send_json(s, packet);
                 s->state = CALL_STATE_INCALL;
-                ac97_start_capture(NULL, 0);
+                audio_start_capture(NULL, 0);
                 phone_init_aec(s);
                 win->needs_redraw = 1;
             } else if (x >= pcx + 20 && x <= pcx + 100 && y >= pcy + 20 && y <= pcy + 60) {
@@ -794,8 +794,8 @@ void phone_on_close(void *w) {
     window_t *win = (window_t *)w;
     phone_state_t *s = get_state(win);
     if (s->state == CALL_STATE_INCALL) {
-        ac97_stop_capture();
-        ac97_stop_playback();
+        audio_stop_capture();
+        audio_stop_playback();
         phone_destroy_aec(s);
     }
     if (s->connected) {
@@ -809,6 +809,7 @@ void phone_on_close(void *w) {
 void phone_init(void) {
     window_t *win = winmgr_create_window(-1, -1, 900, 600, "Phone");
     if (!win) return;
+    winmgr_set_window_size_limits(win, 620, 440, 0, 0);
 
     phone_state_t *s = (phone_state_t *)kmalloc(sizeof(phone_state_t));
     memset(s, 0, sizeof(phone_state_t));

@@ -5,6 +5,7 @@
 
 char *keyboard_get_buffer();
 char keyboard_getc();
+int keyboard_has_char();
 void init_keyboard();
 void keyboard_reset_buffer();
 void keyboard_process_queue();

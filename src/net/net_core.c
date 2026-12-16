@@ -55,19 +55,24 @@ void net_init(void) {
   tcpip_init(NULL, NULL);
   lwip_netif = (struct netif *)kmalloc(sizeof(struct netif));
   ip4_addr_t ipaddr, netmask, gw;
-  IP4_ADDR(&ipaddr, 10,0,2,15);
-  IP4_ADDR(&netmask, 255,255,255,0);
-  IP4_ADDR(&gw, 10,0,2,2);
+  ipaddr.addr = net_cfg.ip;
+  netmask.addr = net_cfg.mask;
+  gw.addr = net_cfg.gateway;
   netif_add(lwip_netif, &ipaddr, &netmask, &gw, NULL, ethernetif_init, tcpip_input);
   netif_set_default(lwip_netif);
   netif_set_up(lwip_netif);
   
-  // Set up lwIP DNS server (QEMU SLIRP default is 10.0.2.3)
+  // Set up lwIP DNS server
   ip_addr_t dns_server;
-  IP4_ADDR(&dns_server, 10,0,2,3);
+  dns_server.addr = net_cfg.dns;
   dns_setserver(0, &dns_server);
   
-  print_serial("LWIP: netif added and up, DNS set\n");
+  // Secondary DNS fallback (Google DNS) to avoid VirtualBox/SLIRP single-point-of-failure
+  ip_addr_t dns_server2;
+  dns_server2.addr = make_ip(8, 8, 8, 8);
+  dns_setserver(1, &dns_server2);
+  
+  print_serial("LWIP: netif added and up, primary + secondary DNS set\n");
 
   print_serial("NET: Stack initialized (IP: 10.0.2.15, GW: 10.0.2.2, MAC: ");
   print_serial("NET: net_cfg address: 0x");
@@ -157,5 +162,47 @@ void net_receive(const uint8_t *packet, uint16_t len) {
     break;
   default:
     break;
+  }
+}
+
+// Bounded polling of NIC for incoming packets with re-entrancy guard
+void net_drain_nic(void) {
+  static volatile int draining = 0;
+  if (__atomic_test_and_set(&draining, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+
+  static uint8_t drain_buf[1600];
+  uint16_t drain_len = 0;
+  int count = 0;
+
+  if (virtio_net_initialized) {
+    while (count < 16 && virtio_net_poll(drain_buf, &drain_len) > 0) {
+      net_receive(drain_buf, drain_len);
+      count++;
+    }
+  } else if (pcnet_dev.initialized) {
+    while (count < 16 && pcnet_poll(drain_buf, &drain_len) > 0) {
+      net_receive(drain_buf, drain_len);
+      count++;
+    }
+  }
+
+  __atomic_clear(&draining, __ATOMIC_RELEASE);
+}
+
+void net_on_wifi_connected(const uint8_t mac[6]) {
+  if (lwip_netif && mac) {
+    memcpy(lwip_netif->hwaddr, mac, 6);
+  }
+  if (dhcp_request() == 0 && lwip_netif) {
+    ip4_addr_t ipaddr, netmask, gw;
+    ipaddr.addr = net_cfg.ip;
+    netmask.addr = net_cfg.mask;
+    gw.addr = net_cfg.gateway;
+    netif_set_addr(lwip_netif, &ipaddr, &netmask, &gw);
+    ip_addr_t dns_server;
+    dns_server.addr = net_cfg.dns;
+    dns_setserver(0, &dns_server);
   }
 }

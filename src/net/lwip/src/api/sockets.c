@@ -64,6 +64,46 @@
 
 #include <string.h>
 
+/* ---- PureOS: track which task owns each socket so the task reaper can
+   abandon the sockets of a killed/crashed task (see lwip_close_all_for_pid).
+   This keeps an orphaned connection from wedging the shared lwip stack. */
+extern int get_current_task_id(void);
+static int lwip_socket_owner[NUM_SOCKETS];
+
+static int lwip_register_owner(int fd) {
+  int idx = fd - LWIP_SOCKET_OFFSET;
+  if (idx < 0 || idx >= NUM_SOCKETS)
+    return -1;
+  lwip_socket_owner[idx] = get_current_task_id();
+  return 0;
+}
+
+static void lwip_clear_owner(int fd) {
+  int idx = fd - LWIP_SOCKET_OFFSET;
+  if (idx < 0 || idx >= NUM_SOCKETS)
+    return;
+  lwip_socket_owner[idx] = -1;
+}
+
+/* Abandon (not fully close: IRQ-safe, no blocking) every socket owned by the
+   given task. Called from the hang watchdog and the task reaper. */
+static struct lwip_sock sockets[NUM_SOCKETS]; /* fwd decl (defn below) */
+void lwip_close_all_for_pid(int pid) {
+  int i;
+  for (i = 0; i < NUM_SOCKETS; i++) {
+    if (lwip_socket_owner[i] != pid)
+      continue;
+    SYS_ARCH_DECL_PROTECT(lev);
+    SYS_ARCH_PROTECT(lev);
+    if (sockets[i].conn) {
+      sockets[i].conn = NULL;
+      sockets[i].lastdata.pbuf = NULL;
+    }
+    lwip_socket_owner[i] = -1;
+    SYS_ARCH_UNPROTECT(lev);
+  }
+}
+
 #ifdef LWIP_HOOK_FILENAME
 #include LWIP_HOOK_FILENAME
 #endif
@@ -569,6 +609,7 @@ alloc_socket(struct netconn *newconn, int accepted)
       sockets[i].sendevent  = (NETCONNTYPE_GROUP(newconn->type) == NETCONN_TCP ? (accepted != 0) : 1);
       sockets[i].errevent   = 0;
 #endif /* LWIP_SOCKET_SELECT || LWIP_SOCKET_POLL */
+      lwip_register_owner(i + LWIP_SOCKET_OFFSET);
       return i + LWIP_SOCKET_OFFSET;
     }
     SYS_ARCH_UNPROTECT(lev);
@@ -845,6 +886,7 @@ lwip_close(int s)
   }
 
   free_socket(sock, is_tcp);
+  lwip_clear_owner(s);
   set_errno(0);
   return 0;
 }

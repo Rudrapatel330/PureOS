@@ -95,6 +95,8 @@ void screenshot_init() {
   window_t *win = winmgr_create_window(-1, -1, 300, 200, "Screenshot");
   if (!win)
     return;
+  win->flags |= WINDOW_FLAG_FIXED_SIZE;
+  winmgr_set_window_size_limits(win, 300, 200, 300, 200);
 
   screenshot_app_t *app = (screenshot_app_t *)kmalloc(sizeof(screenshot_app_t));
   memset(app, 0, sizeof(screenshot_app_t));

@@ -15,8 +15,17 @@ typedef struct {
   uint32_t phys_addr;
   int refcount;
   int creator_pid;
+  uint32_t uid;
   int is_free;
 } shm_segment_t;
+
+typedef struct {
+  int active;
+  int pid;
+  int shmid;
+  uint64_t vaddr;
+  size_t mapped_len;
+} shm_attach_rec_t;
 
 typedef struct {
   int shmid;
@@ -54,6 +63,7 @@ void ipc_init(void);
 // === Window Server Protocol ===
 #define WM_MAX_CLIENTS 16
 #define WM_MAX_WINDOWS_PER_CLIENT 8
+#define WM_MAX_SURFACE_DIM 4096
 
 typedef struct {
   int type; // 0=key, 1=mouse_move, 2=mouse_click, 3=close, 4=resize
@@ -76,6 +86,7 @@ typedef struct {
   uint64_t shm_vaddr; // Shared memory framebuffer
   int shm_id;         // Shared memory segment ID
   int active;
+  void *real_win;     // Native desktop window_t pointer
 } wm_window_t;
 
 int wm_connect(task_t *t);
@@ -84,6 +95,7 @@ int wm_submit_frame(task_t *t, int win_id, void *fb);
 int wm_get_event(task_t *t, wm_event_t *ev);
 int wm_get_mouse(task_t *t, int out[3]);
 void wm_init(void);
+void wm_cleanup_task(task_t *t);
 void wm_dispatch_input(int type, int d1, int d2, int d3);
 
 #endif

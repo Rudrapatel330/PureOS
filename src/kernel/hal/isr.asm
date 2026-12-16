@@ -46,14 +46,44 @@ section .text
     pop rax
 %endmacro
 
+%macro COND_SWAPGS_ENTRY 0
+    test qword [rsp + 144], 3
+    jz %%skip_entry
+    swapgs
+%%skip_entry:
+%endmacro
+
+%macro COND_SWAPGS_EXIT 0
+    test qword [rsp + 144], 3
+    jz %%skip_exit
+    swapgs
+%%skip_exit:
+%endmacro
+
 ; Common ISR stub
 isr_common_stub:
     PUSHALL
+    COND_SWAPGS_ENTRY
+    cld
     
-    mov rdi, rsp   ; Pass registers_t pointer as first argument (SysV ABI)
+    mov rbx, rsp   ; Save original rsp (rbx is callee-saved in SysV)
+    sub rsp, 512
+    and rsp, ~15   ; Align to 16 bytes for fxsave
+    fxsave64 [rsp]
+    
+    mov rdi, rbx   ; Pass registers_t pointer as first argument (SysV ABI)
     call isr_handler
     mov rsp, rax   ; SWITCH STACK if a context switch occurred
     
+    ; Unconditionally restore FPU state for the incoming task
+    ; The state was saved exactly 512 bytes below its registers_t, 16-byte aligned
+    mov rbx, rsp
+    sub rsp, 512
+    and rsp, ~15
+    fxrstor64 [rsp]
+    mov rsp, rbx   ; Restore rsp to point back to registers_t
+    
+    COND_SWAPGS_EXIT
     POPALL
     add rsp, 16    ; Clean up error code and ISR number (8 bytes each)
     iretq
@@ -63,30 +93,55 @@ global isr128_smap
 isr128_smap:
     push qword 0
     push qword 128
-    ; Enable SMAP user access
-    stac
     PUSHALL
+    COND_SWAPGS_ENTRY
+    cld
     
-    mov rdi, rsp
+    mov rbx, rsp
+    sub rsp, 512
+    and rsp, ~15
+    fxsave64 [rsp]
+    
+    mov rdi, rbx
     call isr_handler
     
     ; Restore stack pointer (may have changed due to context switch)
     mov rsp, rax
     
+    mov rbx, rsp
+    sub rsp, 512
+    and rsp, ~15
+    fxrstor64 [rsp]
+    mov rsp, rbx
+    
+    COND_SWAPGS_EXIT
     POPALL
     add rsp, 16
-    ; Disable SMAP user access before returning to user mode
-    clac
     iretq
 
 ; Common IRQ stub
 irq_common_stub:
     PUSHALL
+    COND_SWAPGS_ENTRY
+    cld
     
-    mov rdi, rsp   ; Pass registers_t pointer as first argument
+    mov rbx, rsp   ; Save original rsp
+    sub rsp, 512
+    and rsp, ~15
+    fxsave64 [rsp]
+    
+    mov rdi, rbx   ; Pass registers_t pointer as first argument
     call irq_handler
     mov rsp, rax   ; SWITCH STACK if a context switch occurred
     
+    ; Unconditionally restore FPU state for the incoming task
+    mov rbx, rsp
+    sub rsp, 512
+    and rsp, ~15
+    fxrstor64 [rsp]
+    mov rsp, rbx
+    
+    COND_SWAPGS_EXIT
     POPALL
     add rsp, 16    ; Clean up error code and ISR number
     iretq
@@ -134,6 +189,22 @@ ISR_ERRCODE   12
 ISR_ERRCODE   13
 ISR_ERRCODE   14
 ISR_NOERRCODE 15
+ISR_NOERRCODE 16
+ISR_ERRCODE   17
+ISR_NOERRCODE 18
+ISR_NOERRCODE 19
+ISR_NOERRCODE 20
+ISR_ERRCODE   21
+ISR_NOERRCODE 22
+ISR_NOERRCODE 23
+ISR_NOERRCODE 24
+ISR_NOERRCODE 25
+ISR_NOERRCODE 26
+ISR_NOERRCODE 27
+ISR_NOERRCODE 28
+ISR_ERRCODE   29
+ISR_ERRCODE   30
+ISR_NOERRCODE 31
 
 ; IRQ handlers
 IRQ  0, 32
@@ -157,6 +228,17 @@ IRQ 15, 47
 ISR_NOERRCODE 48
 ; Software yield handler
 ISR_NOERRCODE 49
+
+; Cross-Core TLB Shootdown IPI Handler (Vector 0xFD = 253)
+ISR_NOERRCODE 253
+
+; Spurious APIC Interrupt Handler (Vector 0xFF = 255)
+; Per Intel SDM & Linux sysvec_spurious_apic_interrupt: MUST NOT issue EOI.
+global isr255
+extern spurious_apic_count
+isr255:
+    lock inc qword [rel spurious_apic_count]
+    iretq
 
 ; Syscall handler (with SMAP stac/clac wrapping)
 global isr128

@@ -189,8 +189,6 @@ int tls_connect(tls_conn_t *conn, uint32_t ip, uint16_t port,
   if (conn_res == 1) {
       uint32_t start_conn = get_timer_ticks();
       while ((conn_res = tcp_check_connect(&conn->tcp)) == 1) {
-          extern void kernel_poll_events(void);
-          kernel_poll_events();
           __asm__ volatile("int $49");
           if (get_timer_ticks() - start_conn > 5000) { conn_res = -1; break; }
       }
@@ -217,6 +215,44 @@ int tls_connect(tls_conn_t *conn, uint32_t ip, uint16_t port,
   // suites/PRFs/curves are correctly registered. We use our trust_all_context
   // (tc) which is large enough to be safely initialized as a minimal context.
   br_ssl_client_init_full(sc, (br_x509_minimal_context *)tc, NULL, 0);
+
+  // Check and report hardware cryptographic acceleration
+  const br_block_ctr_class *hw_aes = br_aes_x86ni_ctr_get_vtable();
+  br_ghash hw_ghash = br_ghash_pclmul_get();
+  if (hw_aes && hw_ghash) {
+    print_serial("TLS: Hardware AES-NI and PCLMULQDQ detected! Accelerated AES-GCM active.\n");
+  } else if (hw_aes) {
+    print_serial("TLS: Hardware AES-NI detected (PCLMUL software fallback).\n");
+  } else {
+    print_serial("TLS: No hardware AES-NI detected. Using software constant-time fallback.\n");
+  }
+
+  // Prioritize hardware AES-GCM suites ahead of ChaCha20 so modern servers negotiate native AES
+  static const uint16_t hw_suites[] = {
+    BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    BR_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+    BR_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+    BR_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+    BR_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+    BR_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+    BR_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+    BR_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+    BR_TLS_RSA_WITH_AES_128_GCM_SHA256,
+    BR_TLS_RSA_WITH_AES_256_GCM_SHA384,
+    BR_TLS_RSA_WITH_AES_128_CBC_SHA256,
+    BR_TLS_RSA_WITH_AES_256_CBC_SHA256,
+    BR_TLS_RSA_WITH_AES_128_CBC_SHA,
+    BR_TLS_RSA_WITH_AES_256_CBC_SHA
+  };
+  br_ssl_engine_set_suites(&sc->eng, hw_suites, sizeof(hw_suites) / sizeof(hw_suites[0]));
+  br_ssl_engine_set_default_aes_gcm(&sc->eng);
+  br_ssl_engine_set_default_aes_cbc(&sc->eng);
 
   // Manual overrides for our custom "Trust All" validation and modern
   // constraints
@@ -322,11 +358,9 @@ int tls_connect(tls_conn_t *conn, uint32_t ip, uint16_t port,
     }
 
     if (state & BR_SSL_RECVREC) {
-      idle_count = 0;
       size_t len;
       unsigned char *buf = br_ssl_engine_recvrec_buf(&sc->eng, &len);
 
-      kernel_poll_events();
       int n = tcp_recv(&conn->tcp, buf, (int)len);
       
       if (n < 0) {
@@ -334,9 +368,19 @@ int tls_connect(tls_conn_t *conn, uint32_t ip, uint16_t port,
         return -1004;
       }
       if (n == 0) {
-        // No data yet
+        // No data yet - yield to allow tcpip_thread / driver to receive packets
+        idle_count++;
+        __asm__ volatile("int $49");
+        if (idle_count > 200000) {
+          int err = br_ssl_engine_last_error(&sc->eng);
+          print_serial("TLS: Handshake packet timeout. Error: ");
+          print_serial(tls_error_name(err));
+          print_serial("\n");
+          break;
+        }
         continue;
       }
+      idle_count = 0;
       br_ssl_engine_recvrec_ack(&sc->eng, (size_t)n);
       continue;
     }
@@ -346,10 +390,10 @@ int tls_connect(tls_conn_t *conn, uint32_t ip, uint16_t port,
 
     // Poll NIC during idle
     if (idle_count % 10 == 0) {
-      kernel_poll_events();
+      // Do nothing, let the main task poll the NIC
     }
 
-    if (idle_count > 50000) { // Keep an "inner" stuck check but make it larger
+    if (idle_count > 200000) { // Allow sufficient headroom for VM NAT network delays
       int err = br_ssl_engine_last_error(&sc->eng);
       print_serial("TLS: Stuck idle. Error: ");
       print_serial(tls_error_name(err));
@@ -431,7 +475,6 @@ int tls_recv(tls_conn_t *conn, void *buf, int max_len) {
   uint32_t start = get_timer_ticks();
 
   while (get_timer_ticks() - start < 2000) { // 20s timeout
-    kernel_poll_events();
     unsigned int state = br_ssl_engine_current_state(&sc->eng);
 
     if (state & BR_SSL_RECVAPP) {

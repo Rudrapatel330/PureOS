@@ -442,8 +442,8 @@ static int snp_putu(char *buf, size_t size, size_t pos, unsigned int val) {
   return written;
 }
 
-// Helper: write hex
-static int snp_putx(char *buf, size_t size, size_t pos, unsigned int val) {
+// Helper: write hex with optional width and zero-padding
+static int snp_putx(char *buf, size_t size, size_t pos, unsigned int val, int width, int zero_pad) {
   char tmp[9];
   int i = 0;
 
@@ -454,6 +454,12 @@ static int snp_putx(char *buf, size_t size, size_t pos, unsigned int val) {
       int d = val & 0xF;
       tmp[i++] = (d < 10) ? ('0' + d) : ('a' + d - 10);
       val >>= 4;
+    }
+  }
+
+  if (zero_pad) {
+    while (i < width && i < 8) {
+      tmp[i++] = '0';
     }
   }
 
@@ -475,6 +481,16 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
   while (*fmt) {
     if (*fmt == '%') {
       fmt++;
+      int zero_pad = 0;
+      int width = 0;
+      if (*fmt == '0') {
+        zero_pad = 1;
+        fmt++;
+      }
+      while (*fmt >= '0' && *fmt <= '9') {
+        width = width * 10 + (*fmt - '0');
+        fmt++;
+      }
       switch (*fmt) {
       case 's': {
         const char *s = va_arg(args, const char *);
@@ -493,9 +509,10 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
         pos += snp_putu(buf, size, pos, v);
         break;
       }
-      case 'x': {
+      case 'x':
+      case 'X': {
         unsigned int v = va_arg(args, unsigned int);
-        pos += snp_putx(buf, size, pos, v);
+        pos += snp_putx(buf, size, pos, v, width, zero_pad);
         break;
       }
       case 'c': {
@@ -536,4 +553,15 @@ int snprintf(char *buf, size_t size, const char *fmt, ...) {
   int ret = vsnprintf(buf, size, fmt, args);
   va_end(args);
   return ret;
+}
+
+extern void *kmalloc(size_t size);
+char *strdup(const char *s) {
+  if (!s) return NULL;
+  size_t len = strlen(s) + 1;
+  char *new_s = (char *)kmalloc(len);
+  if (new_s) {
+    memcpy(new_s, s, len);
+  }
+  return new_s;
 }

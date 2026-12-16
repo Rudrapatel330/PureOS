@@ -13,13 +13,48 @@ extern int udp_check_rx(uint8_t **data, int *len);
 
 #include "lwip/api.h"
 
-// Flush all DNS cache entries (no-op since lwIP handles cache)
+#define DNS_CACHE_SIZE 32
+
+typedef struct {
+  char hostname[64];
+  uint32_t ip;
+  uint32_t last_used;
+  int valid;
+} dns_cache_entry_t;
+
+static dns_cache_entry_t dns_cache[DNS_CACHE_SIZE] = {0};
+static uint32_t dns_cache_clock = 0;
+
+// Flush all DNS cache entries
 void dns_cache_flush(void) {
-  print_serial("DNS: Cache flushed (delegated to lwIP)\n");
+  for (int i = 0; i < DNS_CACHE_SIZE; i++) {
+    dns_cache[i].valid = 0;
+  }
+  print_serial("DNS: Cache flushed\n");
 }
+
+#include "adblock.h"
 
 // Resolve a hostname to an IP address using DNS
 uint32_t dns_resolve(const char *hostname) {
+  if (!hostname || !hostname[0]) return 0;
+
+  // Ad/Tracker filter: immediately drop queries for advertising and telemetry domains
+  if (is_ad_tracker_domain(hostname)) {
+    print_serial("ADBLOCK: Dropped DNS lookup for tracker: ");
+    print_serial(hostname);
+    print_serial("\n");
+    return 0;
+  }
+
+  // 1. Check in-memory DNS cache
+  for (int i = 0; i < DNS_CACHE_SIZE; i++) {
+    if (dns_cache[i].valid && strcmp(dns_cache[i].hostname, hostname) == 0) {
+      dns_cache[i].last_used = ++dns_cache_clock;
+      return dns_cache[i].ip;
+    }
+  }
+
   // Static host file to bypass SLIRP emulator DNS timeouts
   if (strcmp(hostname, "frogfind.com") == 0) {
     return make_ip(64, 227, 13, 248);
@@ -31,11 +66,19 @@ uint32_t dns_resolve(const char *hostname) {
       strcmp(hostname, "www.google.com") == 0) {
     return make_ip(142, 251, 43, 100);
   }
+  if (strcmp(hostname, "wikipedia.org") == 0 ||
+      strcmp(hostname, "www.wikipedia.org") == 0 ||
+      strcmp(hostname, "en.wikipedia.org") == 0) {
+    return make_ip(103, 102, 166, 224);
+  }
   if (strcmp(hostname, "httpforever.com") == 0) {
     return make_ip(146, 190, 62, 39);
   }
   if (strcmp(hostname, "theoldnet.com") == 0) {
     return make_ip(159, 203, 14, 9);
+  }
+  if (strcmp(hostname, "patelrudra-pureshare-relay.hf.space") == 0) {
+    return make_ip(44, 207, 204, 34);
   }
 
   // Check if it's already an IP address
@@ -83,6 +126,23 @@ uint32_t dns_resolve(const char *hostname) {
   err_t err = netconn_gethostbyname(hostname, &addr);
   if (err == ERR_OK) {
     print_serial("DNS: Resolved!\n");
+
+    // Populate LRU cache
+    int lru = 0;
+    uint32_t oldest = 0xFFFFFFFF;
+    for (int i = 0; i < DNS_CACHE_SIZE; i++) {
+      if (!dns_cache[i].valid) { lru = i; break; }
+      if (dns_cache[i].last_used < oldest) {
+        oldest = dns_cache[i].last_used;
+        lru = i;
+      }
+    }
+    strncpy(dns_cache[lru].hostname, hostname, sizeof(dns_cache[lru].hostname) - 1);
+    dns_cache[lru].hostname[sizeof(dns_cache[lru].hostname) - 1] = 0;
+    dns_cache[lru].ip = addr.addr;
+    dns_cache[lru].valid = 1;
+    dns_cache[lru].last_used = ++dns_cache_clock;
+
     return addr.addr; // In lwIP IPV4, addr.addr contains the u32 IP in network byte order
   }
 

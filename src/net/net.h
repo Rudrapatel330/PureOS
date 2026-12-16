@@ -129,6 +129,7 @@ void net_send_eth(const uint8_t *dest_mac, uint16_t type, const void *payload,
 
 // ====== Receive dispatch ======
 void net_receive(const uint8_t *packet, uint16_t len);
+void net_drain_nic(void);
 
 // ====== ARP ======
 void arp_init(void);

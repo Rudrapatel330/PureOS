@@ -38,7 +38,7 @@ static window_t *find_topmost_visible_on_workspace(int ws_idx) {
   // Walk Z-order from top (end) to bottom (start)
   for (int i = window_count - 1; i >= 0; i--) {
     int win_idx = window_z_order[i];
-    if (win_idx < 0) continue;
+    if (win_idx < 0 || win_idx >= 32) continue;
     window_t *win = &windows[win_idx];
     if (win->exists && win->id != 0 && win->workspace == ws_idx &&
         !win->ws_hidden && !win->is_minimized && win->fading_mode != 2) {
@@ -116,9 +116,20 @@ void workspace_switch(int idx) {
     compositor_invalidate_window(target);
   }
 
+  // Recalculate tiling layout for the new workspace
+  extern void winmgr_tile_recalculate(int);
+  extern wm_layout_t winmgr_get_layout(void);
+  if (winmgr_get_layout() != LAYOUT_FLOATING) {
+    winmgr_tile_recalculate(1);
+  }
+
   // Invalidate entire screen to redraw
   extern int screen_width, screen_height;
   compositor_invalidate_rect(0, 0, screen_width, screen_height);
+  extern void startmenu_invalidate_glass(void);
+  extern void sysmenu_invalidate_glass(void);
+  startmenu_invalidate_glass();
+  sysmenu_invalidate_glass();
 }
 
 void workspace_set_focus_on(int ws_idx, window_t *win) {

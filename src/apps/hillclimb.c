@@ -10,6 +10,10 @@
 
 extern uint8_t key_state[256];
 
+/* Rust general-purpose FPS limiter + dirty rect (slot 2 = hillclimb, 60 FPS) */
+extern int accel_should_update(unsigned int slot, unsigned int fps);
+extern void compositor_invalidate_rect(int x, int y, int w, int h);
+
 // Game Structures
 typedef struct {
     float x, y;
@@ -185,6 +189,9 @@ static void spawn_coin_group(hillclimb_app_t *app, float start_x, int value, int
 void hillclimb_update(window_t *win) {
     hillclimb_app_t *app = get_hc(win);
     if (!app) return;
+
+    // Cap hill climb at 60 FPS
+    if (!accel_should_update(2, 60)) return;
     
     if (app->game_over) {
         if (key_state[0x39]) { // Spacebar
@@ -306,8 +313,8 @@ void hillclimb_update(window_t *win) {
     if (car->x > app->score) app->score = (int)car->x;
     
     win->needs_redraw = 1;
-    extern int ui_dirty;
-    ui_dirty = 1;
+    // Only redraw hillclimb window, not the entire screen
+    compositor_invalidate_rect(win->x, win->y, win->width, win->height);
 }
 
 void hillclimb_draw(window_t *win) {
@@ -442,6 +449,8 @@ void hillclimb_init() {
     reset_game(app);
     
     window_t *win = winmgr_create_window(100, 100, 640, 480, "Hill Climb Racing");
+    if (!win) return;
+    winmgr_set_window_size_limits(win, 540, 400, 0, 0);
         
     win->user_data = app;
     app->win = win;

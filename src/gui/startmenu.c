@@ -1,34 +1,51 @@
 #include "startmenu.h"
+#include "font.h"
 #include "../drivers/vga.h"
+#include "../kernel/anim.h"
 #include "../kernel/window.h"
 #include "../fs/fs.h"
 #include "../kernel/image.h"
 #include "../kernel/heap.h"
-#include "../kernel/anim.h"
 #include "../kernel/screen.h"
 #include "../kernel/string.h"
 
-#define PADDING 60
-#define SEARCH_H 44
-#define ICON_SIZE 64
-#define GRID_COLS 6
-#define CELL_H 140
+// --- CARD GEOMETRY (PART OF THE DESKTOP, NOT A DESKTOP) ---
+#define CARD_W 760
+#define CARD_H 530
+#define CORNER_R 16
+#define PAD_X 32
+#define GRID_COLS 7
+#define CELL_H 108
+#define ICON_SIZE 48
+#define SEARCH_H 38
 
-// Colors - Ultra-modern deep translucent palette
-#define COL_BG 0xA012121A
-#define COL_SEARCH 0x25FFFFFF
-#define COL_TEXT 0xFFFFFFFF
-#define COL_DIM 0xFFA0A0B0
-#define COL_ACCENT 0xFF00A3FF
-#define COL_DIVIDER 0x15FFFFFF
+// --- COLORS (LUXURY FROSTED GLASS PALETTE) ---
+#define COL_CARD_TINT 0x44000000
+#define COL_SEARCH_BG 0x25FFFFFF
+#define COL_BORDER    0x40FFFFFF
+#define COL_TEXT      0xFFFFFFFF
+#define COL_DIM       0xFFA0A0B0
+#define COL_ACCENT    0xFF00A3FF
+#define COL_DIVIDER   0x20FFFFFF
 
 static int menu_active = 0;
 static int menu_closing = 0;
-static animation_t anim_p; // Progress: 0.0 to 1.0
-static uint32_t *startmenu_surface = 0;
-static uint32_t *blurred_bg_surface = 0;
-static int blur_cache_valid = 0;
-static int menu_w = 0, menu_h = 0;
+static int sm_settle_frames = 0;
+static animation_t anim_y;
+static animation_t anim_alpha;
+static int card_x = 0;
+static int card_y = 0;
+
+static uint32_t *startmenu_glass = 0;
+static uint32_t *startmenu_composed = 0;
+static int glass_cache_valid = 0;
+static int surface_dirty = 1;
+static int hovered_item = -1;
+static int sm_internal_invalidation = 0;
+static uint32_t sm_last_bg_hash = 0;
+static uint32_t startmenu_calc_bg_hash(void);
+
+extern int start_menu_open;
 
 typedef struct {
   const char *label;
@@ -57,7 +74,6 @@ extern void recorder_init();
 extern void pong_init();
 extern void song_app_init();
 
-// --- Launch wrappers ---
 static void launch_term() { terminal_init(); }
 static void launch_editor() { editor_init(); }
 static void launch_calc() { calculator_init(); }
@@ -76,6 +92,8 @@ static void launch_phone() { phone_init(); }
 static void launch_recorder() { recorder_init(); }
 static void launch_pong() { pong_init(); }
 static void launch_music() { song_app_init(); }
+extern void purepoint_init();
+static void launch_purepoint() { purepoint_init(); }
 
 static menu_item_t pinned_items[] = {
     {"Terminal", 0xFF38B764, "/TERMINAL.PNG", 0, launch_term},
@@ -88,7 +106,8 @@ static menu_item_t pinned_items[] = {
     {"Video", 0xFFE040FB, "/VIDEO.PNG", 0, launch_video},
     {"Task Mgr", 0xFF66BB6A, 0, 0, launch_taskmgr},
     {"Lock", 0xFFE53935, 0, 0, launch_lock},
-    {"PDF Reader", 0xFFCC3333, 0, 0, launch_pdfreader},
+    {"PDF Reader", 0xFFCC3333, "/PDFREADE.PNG", 0, launch_pdfreader},
+    {"PurePoint", 0xFFD24726, "/NOTES.PNG", 0, launch_purepoint},
     {"Photos", 0xFFE91E63, "/PHOTOS.PNG", 0, launch_photos},
     {"Mail", 0xFF00AADD, "/MAIL.PNG", 0, launch_mail},
     {"Chat", 0xFF25D366, "/CHAT.PNG", 0, launch_chat},
@@ -98,78 +117,206 @@ static menu_item_t pinned_items[] = {
     {"Music", 0xFF1DB954, "/MUSIC.PNG", 0, launch_music}};
 #define PINNED_COUNT (sizeof(pinned_items) / sizeof(pinned_items[0]))
 
-static int hovered_item = -1;
-
 extern void compositor_invalidate_rect(int x, int y, int w, int h);
 extern int screen_width, screen_height;
-extern void compositor_blur_rect(uint32_t *buffer, int x, int y, int w, int h, int radius);
-static void startmenu_render_to_cache();
 
-static void menu_close_complete(void *data) {
-  (void)data;
-  menu_active = 0;
-  menu_closing = 0;
-  extern int ui_dirty;
-  ui_dirty = 1;
-  compositor_invalidate_rect(0, 24, menu_w, menu_h);
+static void startmenu_calc_pos(void) {
+  card_x = (screen_width - CARD_W) / 2;
+  // Centered nicely in the desktop area above dock
+  card_y = (screen_height - 110 - CARD_H) / 2 + 15;
+  if (card_y < 28) card_y = 28;
 }
 
-void startmenu_show(int x, int y) {
-  (void)x; (void)y;
-  extern int ui_dirty;
-  
-  menu_w = screen_width;
-  menu_h = screen_height - 24 - 62; // Cover area between bars
-
-  if (!startmenu_surface) {
-    startmenu_surface = (uint32_t *)kmalloc(menu_w * menu_h * 4);
-  }
-  if (!blurred_bg_surface) {
-    blurred_bg_surface = (uint32_t *)kmalloc(menu_w * menu_h * 4);
-  }
-
-  if (!menu_active && !menu_closing) {
-    menu_active = 1;
-    menu_closing = 0;
-    blur_cache_valid = 0; // Request new capture
-    startmenu_render_to_cache();
-    
-    // Animate fade-in matching the closing animation
-    anim_start(&anim_p, 0.0f, 1.0f, 0.20f, EASE_OUT_CUBIC);
-  } else {
-    menu_closing = 1;
-    float cur_p = anim_p.active ? anim_p.current_val : 1.0f;
-    anim_start(&anim_p, cur_p, 0.0f, 0.20f, EASE_OUT_CUBIC);
-    anim_p.on_complete = menu_close_complete;
-  }
-
-  ui_dirty = 1;
-  // Let startmenu_tick_animation handle the invalidation bounds
+int startmenu_get_x() { startmenu_calc_pos(); return card_x; }
+int startmenu_get_y() {
+  if (anim_y.active || menu_active || menu_closing)
+    return (int)anim_y.current_val;
+  startmenu_calc_pos();
+  return card_y;
 }
+int startmenu_get_w() { return CARD_W; }
+int startmenu_get_h() { return CARD_H; }
 
-int startmenu_is_active() { return menu_active || menu_closing; }
-int startmenu_is_animating() { return anim_p.active; }
+int startmenu_is_active(void) { return menu_active || menu_closing; }
+int startmenu_is_animating(void) { return anim_y.active || anim_alpha.active || (sm_settle_frames > 0); }
 
 void startmenu_tick_animation(float dt) {
-  if (anim_p.active) {
-    anim_tick(&anim_p, dt);
-    compositor_invalidate_rect(0, 24, menu_w, menu_h);
+  startmenu_calc_pos();
+  if (anim_y.active || anim_alpha.active) {
+    int old_y = (int)anim_y.current_val;
+    if (anim_y.active) anim_tick(&anim_y, dt);
+    if (anim_alpha.active) anim_tick(&anim_alpha, dt);
+    int new_y = (int)anim_y.current_val;
+    int min_y = (old_y < new_y) ? old_y : new_y;
+    int max_y = (old_y > new_y) ? old_y : new_y;
+    sm_internal_invalidation = 1;
+    compositor_invalidate_rect(card_x - 2, min_y - 2,
+                               CARD_W + 4, (max_y - min_y) + CARD_H + 4);
+    sm_internal_invalidation = 0;
+    extern int ui_dirty;
+    ui_dirty = 1;
+
+    if (!anim_y.active && !anim_alpha.active) {
+      if (menu_closing) {
+        menu_active = 0;
+        menu_closing = 0;
+        start_menu_open = 0;
+        glass_cache_valid = 0;
+        sm_internal_invalidation = 1;
+        compositor_invalidate_rect(card_x - 2, min_y - 2,
+                                   CARD_W + 4, (max_y - min_y) + CARD_H + 4);
+        sm_internal_invalidation = 0;
+      }
+      sm_settle_frames = 4;
+    }
+  }
+  if (sm_settle_frames > 0) {
+    sm_settle_frames--;
+    int cy = (int)anim_y.current_val;
+    sm_internal_invalidation = 1;
+    compositor_invalidate_rect(card_x - 2, cy - 2, CARD_W + 4, CARD_H + 4);
+    sm_internal_invalidation = 0;
     extern int ui_dirty;
     ui_dirty = 1;
   }
 }
 
+// --- DRAWING HELPERS ---
+static void draw_rounded_rect_card(int x, int y, int w, int h, int r,
+                                   uint32_t col, uint32_t *buf) {
+  uint8_t a = (col >> 24) & 0xFF;
+  if (a == 0) a = 255;
+  uint8_t tr = (col >> 16) & 0xFF;
+  uint8_t tg = (col >> 8) & 0xFF;
+  uint8_t tb = col & 0xFF;
+
+  for (int py = y; py < y + h; py++) {
+    if (py < 0 || py >= CARD_H) continue;
+    for (int px = x; px < x + w; px++) {
+      if (px < 0 || px >= CARD_W) continue;
+      int draw = 1;
+      if (px < x + r && py < y + r) {
+        int dx = (x + r) - px - 1, dy = (y + r) - py - 1;
+        if (dx * dx + dy * dy >= r * r) draw = 0;
+      } else if (px >= x + w - r && py < y + r) {
+        int dx = px - (x + w - r), dy = (y + r) - py - 1;
+        if (dx * dx + dy * dy >= r * r) draw = 0;
+      } else if (px < x + r && py >= y + h - r) {
+        int dx = (x + r) - px - 1, dy = py - (y + h - r);
+        if (dx * dx + dy * dy >= r * r) draw = 0;
+      } else if (px >= x + w - r && py >= y + h - r) {
+        int dx = px - (x + w - r), dy = py - (y + h - r);
+        if (dx * dx + dy * dy >= r * r) draw = 0;
+      }
+      if (draw) {
+        if (a == 255) {
+          buf[py * CARD_W + px] = col;
+        } else {
+          uint32_t bg = buf[py * CARD_W + px];
+          uint8_t br = (bg >> 16) & 0xFF;
+          uint8_t bg_g = (bg >> 8) & 0xFF;
+          uint8_t bb = bg & 0xFF;
+          uint32_t nr = (tr * a + br * (255 - a)) >> 8;
+          uint32_t ng = (tg * a + bg_g * (255 - a)) >> 8;
+          uint32_t nb = (tb * a + bb * (255 - a)) >> 8;
+          buf[py * CARD_W + px] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+        }
+      }
+    }
+  }
+}
+
+static void draw_rounded_rect_card_outline(int x, int y, int w, int h, int r,
+                                           uint32_t col, uint32_t *buf) {
+  uint8_t tr = (col >> 16) & 0xFF;
+  uint8_t tg = (col >> 8) & 0xFF;
+  uint8_t tb = col & 0xFF;
+
+  for (int j = 0; j < h; j++) {
+    int py = y + j;
+    if (py < 0 || py >= CARD_H) continue;
+    for (int i = 0; i < w; i++) {
+      int px = x + i;
+      if (px < 0 || px >= CARD_W) continue;
+
+      int is_edge = 0;
+      if (i == 0 || i == w - 1 || j == 0 || j == h - 1) is_edge = 1;
+      if (i < r && j < r) {
+        int dx = r - i - 1, dy = r - j - 1;
+        int d2 = dx * dx + dy * dy;
+        is_edge = (d2 >= (r - 2) * (r - 2) && d2 <= r * r);
+      } else if (i >= w - r && j < r) {
+        int dx = i - (w - r), dy = r - j - 1;
+        int d2 = dx * dx + dy * dy;
+        is_edge = (d2 >= (r - 2) * (r - 2) && d2 <= r * r);
+      } else if (i < r && j >= h - r) {
+        int dx = r - i - 1, dy = j - (h - r);
+        int d2 = dx * dx + dy * dy;
+        is_edge = (d2 >= (r - 2) * (r - 2) && d2 <= r * r);
+      } else if (i >= w - r && j >= h - r) {
+        int dx = i - (w - r), dy = j - (h - r);
+        int d2 = dx * dx + dy * dy;
+        is_edge = (d2 >= (r - 2) * (r - 2) && d2 <= r * r);
+      }
+
+      if (is_edge) {
+        uint32_t bg = buf[py * CARD_W + px];
+        uint8_t a = 64;
+        uint8_t br = (bg >> 16) & 0xFF, bg_g = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+        uint32_t nr = (tr * a + br * (255 - a)) >> 8;
+        uint32_t ng = (tg * a + bg_g * (255 - a)) >> 8;
+        uint32_t nb = (tb * a + bb * (255 - a)) >> 8;
+        buf[py * CARD_W + px] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+      }
+    }
+  }
+}
+
+static void draw_circle_card(int cx, int cy, int r, uint32_t col, uint32_t *buf) {
+  for (int py = cy - r; py <= cy + r; py++) {
+    if (py < 0 || py >= CARD_H) continue;
+    int dy = py - cy;
+    for (int px = cx - r; px <= cx + r; px++) {
+      if (px < 0 || px >= CARD_W) continue;
+      int dx = px - cx;
+      if (dx * dx + dy * dy <= r * r) {
+        buf[py * CARD_W + px] = col;
+      }
+    }
+  }
+}
+
+static void mask_corners_card(uint32_t *buf, int w, int h, int r) {
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      int in_corner = 0;
+      if (x < r && y < r) {
+        int dx = r - x - 1, dy = r - y - 1;
+        if (dx * dx + dy * dy >= r * r) in_corner = 1;
+      } else if (x >= w - r && y < r) {
+        int dx = x - (w - r), dy = r - y - 1;
+        if (dx * dx + dy * dy >= r * r) in_corner = 1;
+      } else if (x < r && y >= h - r) {
+        int dx = r - x - 1, dy = y - (h - r);
+        if (dx * dx + dy * dy >= r * r) in_corner = 1;
+      } else if (x >= w - r && y >= h - r) {
+        int dx = x - (w - r), dy = y - (h - r);
+        if (dx * dx + dy * dy >= r * r) in_corner = 1;
+      }
+      if (in_corner) {
+        buf[y * w + x] = 0x00000000;
+      }
+    }
+  }
+}
+
 static void draw_app_icon(int x, int y, int idx, uint32_t *buffer) {
   menu_item_t *item = &pinned_items[idx];
-  
-  // Try loading icon if path exists and not yet loaded
+
+  // Try loading icon once if not yet loaded
   if (item->icon_path && !item->icon_data) {
     file_entry_t *f = fs_find(item->icon_path);
     if (f) {
-      extern void print_serial(const char *str);
-      print_serial("startmenu: found ");
-      print_serial(item->icon_path);
-      print_serial("\n");
       uint8_t *raw = (uint8_t *)kmalloc(f->size + 16);
       if (raw) {
         int rs = fs_read(item->icon_path, raw);
@@ -177,21 +324,38 @@ static void draw_app_icon(int x, int y, int idx, uint32_t *buffer) {
           int iw, ih, in;
           unsigned char *pixels = stbi_load_from_memory(raw, rs, &iw, &ih, &in, 4);
           if (pixels) {
-            // Resize to ICON_SIZE x ICON_SIZE and convert to ARGB
             uint32_t *resized = (uint32_t *)kmalloc(ICON_SIZE * ICON_SIZE * 4);
             if (resized) {
               uint32_t *p32 = (uint32_t *)pixels;
               for (int py = 0; py < ICON_SIZE; py++) {
-                int sy = (py * ih) / ICON_SIZE;
+                int sy0 = (py * ih) / ICON_SIZE;
+                int sy1 = ((py + 1) * ih) / ICON_SIZE;
+                if (sy1 <= sy0) sy1 = sy0 + 1;
                 for (int px = 0; px < ICON_SIZE; px++) {
-                  int sx = (px * iw) / ICON_SIZE;
-                  uint32_t p = p32[sy * iw + sx];
-                  // RGBA -> ARGB
-                  uint8_t r = p & 0xFF;
-                  uint8_t g = (p >> 8) & 0xFF;
-                  uint8_t b = (p >> 16) & 0xFF;
-                  uint8_t a = (p >> 24) & 0xFF;
-                  resized[py * ICON_SIZE + px] = (a << 24) | (r << 16) | (g << 8) | b;
+                  int sx0 = (px * iw) / ICON_SIZE;
+                  int sx1 = ((px + 1) * iw) / ICON_SIZE;
+                  if (sx1 <= sx0) sx1 = sx0 + 1;
+                  uint32_t r_sum = 0, g_sum = 0, b_sum = 0, a_sum = 0, cnt = 0;
+                  for (int sy = sy0; sy < sy1; sy++) {
+                    for (int sx = sx0; sx < sx1; sx++) {
+                      uint32_t p = p32[sy * iw + sx];
+                      uint8_t a = (p >> 24) & 0xFF;
+                      if (a == 0) continue;
+                      r_sum += p & 0xFF;
+                      g_sum += (p >> 8) & 0xFF;
+                      b_sum += (p >> 16) & 0xFF;
+                      a_sum += a;
+                      cnt++;
+                    }
+                  }
+                  if (cnt) {
+                    resized[py * ICON_SIZE + px] = (a_sum / cnt << 24) |
+                                                   (r_sum / cnt << 16) |
+                                                   (g_sum / cnt << 8) |
+                                                   (b_sum / cnt);
+                  } else {
+                    resized[py * ICON_SIZE + px] = 0;
+                  }
                 }
               }
               item->icon_data = resized;
@@ -202,34 +366,38 @@ static void draw_app_icon(int x, int y, int idx, uint32_t *buffer) {
         kfree(raw);
       }
     }
-    // If loading failed, set icon_path to NULL so we don't retry every frame
     if (!item->icon_data) item->icon_path = 0;
   }
 
   if (item->icon_data) {
-    // Draw cached image icon
     for (int py = 0; py < ICON_SIZE; py++) {
-      if (y + py < 0 || y + py >= menu_h) continue;
+      if (y + py < 0 || y + py >= CARD_H) continue;
       for (int px = 0; px < ICON_SIZE; px++) {
-        if (x + px < 0 || x + px >= menu_w) continue;
+        if (x + px < 0 || x + px >= CARD_W) continue;
         uint32_t p = item->icon_data[py * ICON_SIZE + px];
         uint8_t a = (p >> 24) & 0xFF;
         if (a == 0) continue;
         if (a == 255) {
-          buffer[(y + py) * menu_w + (x + px)] = p;
+          buffer[(y + py) * CARD_W + (x + px)] = p;
         } else {
-          // Do not blend with the empty cache buffer here! 
-          // Preserve original un-premultiplied RGB and Alpha so startmenu_draw can blend it correctly.
-          buffer[(y + py) * menu_w + (x + px)] = p;
+          uint32_t bg = buffer[(y + py) * CARD_W + (x + px)];
+          uint8_t br = (bg >> 16) & 0xFF, bg_g = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+          uint8_t pr = (p >> 16) & 0xFF, pg = (p >> 8) & 0xFF, pb = p & 0xFF;
+          uint32_t nr = (pr * a + br * (255 - a)) >> 8;
+          uint32_t ng = (pg * a + bg_g * (255 - a)) >> 8;
+          uint32_t nb = (pb * a + bb * (255 - a)) >> 8;
+          buffer[(y + py) * CARD_W + (x + px)] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
         }
       }
     }
   } else {
-    // Fallback: Original vector-ish icon
+    // Fallback icon
     uint32_t col = item->icon_col;
-    int r = 14;
+    int r = 10;
     for (int py = 0; py < ICON_SIZE; py++) {
+      if (y + py < 0 || y + py >= CARD_H) continue;
       for (int px = 0; px < ICON_SIZE; px++) {
+        if (x + px < 0 || x + px >= CARD_W) continue;
         int draw = 1;
         if (px < r && py < r) {
           int dx = r - px - 1, dy = r - py - 1;
@@ -244,315 +412,380 @@ static void draw_app_icon(int x, int y, int idx, uint32_t *buffer) {
           int dx = px - (ICON_SIZE - r), dy = py - (ICON_SIZE - r);
           if (dx * dx + dy * dy >= r * r) draw = 0;
         }
-        if (draw) buffer[(y + py) * menu_w + (x + px)] = col;
+        if (draw) buffer[(y + py) * CARD_W + (x + px)] = col;
       }
     }
-    // Simplified symbols
     int cx = x + ICON_SIZE / 2;
     int cy = y + ICON_SIZE / 2;
     const char *name = item->label;
-    if (strcmp(name, "Terminal") == 0) vga_draw_string_surface(cx - 8, cy - 4, ">_", 0xFFFFFFFF, buffer, menu_w, menu_h);
-    else if (strcmp(name, "Explorer") == 0) vga_draw_rect_surface(cx - 14, cy - 8, 28, 20, 0xFFFFF176, buffer, menu_w, menu_h);
+    if (strcmp(name, "Terminal") == 0)
+      font_draw_string_surface(cx - 8, cy - 6, ">_", 0xFFFFFFFF, buffer, CARD_W, CARD_H, 14);
+    else if (strcmp(name, "Task Mgr") == 0)
+      font_draw_string_surface(cx - 12, cy - 6, "CPU", 0xFFFFFFFF, buffer, CARD_W, CARD_H, 14);
+    else if (strcmp(name, "Lock") == 0)
+      font_draw_string_surface(cx - 8, cy - 6, "LK", 0xFFFFFFFF, buffer, CARD_W, CARD_H, 14);
   }
 }
 
-static void startmenu_render_to_cache() {
-  if (!startmenu_surface) return;
-  uint32_t *buffer = startmenu_surface;
-  for (int i = 0; i < menu_w * menu_h; i++) buffer[i] = 0x00000000;
+// --- RENDER ALL CONTROLS TO COMPOSED SURFACE ---
+static void startmenu_render_all(void) {
+  if (!startmenu_glass || !startmenu_composed) return;
 
-  // Render icons and text to surface
-  int sy = 60;
-  int sw = 460;
-  int sx = (menu_w - sw) / 2;
-  vga_draw_rect_surface(sx, sy, sw, SEARCH_H, COL_SEARCH, buffer, menu_w, menu_h);
-  vga_draw_string_surface(sx + 16, sy + 15, "Search apps...", 0xFFAAAAAA, buffer, menu_w, menu_h);
+  // 1. Copy fresh blurred glass
+  memcpy(startmenu_composed, startmenu_glass, CARD_W * CARD_H * 4);
 
-  int cell_w = (menu_w - PADDING * 2) / GRID_COLS;
-  int grid_y = sy + SEARCH_H + 60;
+  // 2. Subtle glass border outline
+  draw_rounded_rect_card_outline(0, 0, CARD_W, CARD_H, CORNER_R, COL_BORDER, startmenu_composed);
+
+  // 3. Search Bar
+  int sw = 420;
+  int sh = SEARCH_H;
+  int sx = (CARD_W - sw) / 2;
+  int sy = 20;
+  draw_rounded_rect_card(sx, sy, sw, sh, 10, COL_SEARCH_BG, startmenu_composed);
+  draw_rounded_rect_card_outline(sx, sy, sw, sh, 10, 0x30FFFFFF, startmenu_composed);
+  font_draw_string_surface(sx + 16, sy + 11, "Search apps...", 0xFFAAAAAA, startmenu_composed, CARD_W, CARD_H, 14);
+
+  // 4. App Grid (6 cols x 3 rows)
+  int cell_w = (CARD_W - PAD_X * 2) / GRID_COLS;
+  int grid_y = sy + sh + 18;
+
   for (int i = 0; i < (int)PINNED_COUNT; i++) {
     int col = i % GRID_COLS;
     int row = i / GRID_COLS;
-    int ix = PADDING + (col * cell_w) + (cell_w - ICON_SIZE) / 2;
-    int iy = grid_y + row * CELL_H;
-    if (iy + ICON_SIZE > menu_h) continue;
+    int cx = PAD_X + col * cell_w;
+    int c_y = grid_y + row * CELL_H;
+    if (c_y + CELL_H > CARD_H - 50) continue;
 
-    draw_app_icon(ix, iy, i, buffer);
+    // Subtle hover glow (no visible box/outline)
+    if (i == hovered_item) {
+      draw_rounded_rect_card(cx + 4, c_y - 2, cell_w - 8, CELL_H - 6, 10, 0x10FFFFFF, startmenu_composed);
+    }
 
-    int lbl_len = 0;
+    // Centered Icon
+    int ix = cx + (cell_w - ICON_SIZE) / 2;
+    int iy = c_y + 6;
+    draw_app_icon(ix, iy, i, startmenu_composed);
+
+    // Centered Label with Crisp Proportional Typography
     const char *lbl = pinned_items[i].label;
-    while (lbl[lbl_len]) lbl_len++;
-    int lbl_x = PADDING + col * cell_w + (cell_w - lbl_len * 8) / 2;
-    vga_draw_string_surface(lbl_x, iy + ICON_SIZE + 12, lbl, COL_TEXT, buffer, menu_w, menu_h);
+    int str_w = font_get_string_width(lbl, 14);
+    int lbl_x = cx + (cell_w - str_w) / 2;
+    font_draw_string_surface(lbl_x, iy + ICON_SIZE + 6, lbl, COL_TEXT, startmenu_composed, CARD_W, CARD_H, 14);
   }
 
-  int footer_y = menu_h - 60;
-  vga_draw_rect_surface(PADDING, footer_y, menu_w - PADDING * 2, 1, COL_DIVIDER, buffer, menu_w, menu_h);
-  vga_draw_string_surface(PADDING + 10, footer_y + 20, "Rudra Patel", COL_TEXT, buffer, menu_w, menu_h);
-  vga_draw_string_surface(menu_w - PADDING - 80, footer_y + 20, "Shut Down", COL_ACCENT, buffer, menu_w, menu_h);
+  // 5. Footer (Divider line, user name, and Shut Down)
+  int footer_y = CARD_H - 46;
+  for (int x = PAD_X; x < CARD_W - PAD_X; x++) {
+    uint32_t bg = startmenu_composed[footer_y * CARD_W + x];
+    uint8_t a = 32;
+    uint8_t br = (bg >> 16) & 0xFF, bg_g = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+    uint32_t nr = (255 * a + br * (255 - a)) >> 8;
+    uint32_t ng = (255 * a + bg_g * (255 - a)) >> 8;
+    uint32_t nb = (255 * a + bb * (255 - a)) >> 8;
+    startmenu_composed[footer_y * CARD_W + x] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+  }
+
+  // Avatar circle + "Rudra Patel"
+  draw_circle_card(PAD_X + 14, footer_y + 22, 10, 0xFF3584E4, startmenu_composed);
+  font_draw_string_surface(PAD_X + 9, footer_y + 14, "R", 0xFFFFFFFF, startmenu_composed, CARD_W, CARD_H, 14);
+  font_draw_string_surface(PAD_X + 32, footer_y + 14, "Rudra Patel", COL_TEXT, startmenu_composed, CARD_W, CARD_H, 14);
+
+  // "Shut Down" button on right
+  int sdw = font_get_string_width("Shut Down", 14);
+  font_draw_string_surface(CARD_W - PAD_X - sdw, footer_y + 14, "Shut Down", COL_ACCENT, startmenu_composed, CARD_W, CARD_H, 14);
+
+  // 6. Clean transparent outer corners
+  mask_corners_card(startmenu_composed, CARD_W, CARD_H, CORNER_R);
+  surface_dirty = 0;
 }
 
-static void startmenu_fast_blur(uint32_t *surface, int w, int h) {
-  int dw = w / 4;
-  int dh = h / 4;
-  if (dw <= 0 || dh <= 0 || dw > 480 || dh > 270) return;
-  
-  static uint32_t down_buf[480 * 270];
-  static uint32_t blur_buf[480 * 270];
-  
-  // 1. Box Downsample 4x
-  for (int y = 0; y < dh; y++) {
-    for (int x = 0; x < dw; x++) {
-      int r = 0, g = 0, b = 0;
-      for (int dy = 0; dy < 4; dy++) {
-        uint32_t *row = &surface[(y * 4 + dy) * w];
-        for (int dx = 0; dx < 4; dx++) {
-          uint32_t p = row[x * 4 + dx];
-          r += (p >> 16) & 0xFF;
-          g += (p >> 8) & 0xFF;
-          b += p & 0xFF;
-        }
+// --- REBUILD GLASS (ON OPEN ONLY) ---
+static void startmenu_rebuild_glass(uint32_t *screen_buf) {
+  if (!startmenu_glass || !screen_buf) return;
+  startmenu_calc_pos();
+
+  for (int y = 0; y < CARD_H; y++) {
+    int sy = card_y + y;
+    if (sy < 0 || sy >= screen_height) {
+      memset(&startmenu_glass[y * CARD_W], 0, CARD_W * 4);
+      continue;
+    }
+    if (card_x >= 0 && card_x + CARD_W <= screen_width) {
+      memcpy(&startmenu_glass[y * CARD_W], &screen_buf[sy * screen_width + card_x], CARD_W * 4);
+    } else {
+      for (int x = 0; x < CARD_W; x++) {
+        int sx = card_x + x;
+        if (sx >= 0 && sx < screen_width)
+          startmenu_glass[y * CARD_W + x] = screen_buf[sy * screen_width + sx];
+        else
+          startmenu_glass[y * CARD_W + x] = 0xFF2D2D2D;
       }
-      down_buf[y * dw + x] = 0xFF000000 | ((r/16) << 16) | ((g/16) << 8) | (b/16);
     }
   }
-  
-  // 2. Horizontal Blur (radius 3)
-  for (int y = 0; y < dh; y++) {
-    for (int x = 0; x < dw; x++) {
-      int r = 0, g = 0, b = 0, count = 0;
-      for (int dx = -3; dx <= 3; dx++) {
-        int nx = x + dx;
-        if (nx >= 0 && nx < dw) {
-          uint32_t p = down_buf[y * dw + nx];
-          r += (p >> 16) & 0xFF;
-          g += (p >> 8) & 0xFF;
-          b += p & 0xFF;
-          count++;
-        }
-      }
-      blur_buf[y * dw + x] = 0xFF000000 | ((r/count) << 16) | ((g/count) << 8) | (b/count);
+
+  extern void compositor_picom_liquid_glass(
+      uint32_t *target_buffer, int screen_w, int screen_h, int bx, int by,
+      int bw, int bh, int passes, uint32_t tint_color, int r_corner);
+
+  // 2 passes Dual Kawase blur with frosted glass tint matching lock screen
+  compositor_picom_liquid_glass(startmenu_glass, CARD_W, CARD_H, 0, 0,
+                                CARD_W, CARD_H, 2, COL_CARD_TINT, 0);
+
+  mask_corners_card(startmenu_glass, CARD_W, CARD_H, CORNER_R);
+  glass_cache_valid = 1;
+  sm_last_bg_hash = startmenu_calc_bg_hash();
+
+  startmenu_render_all();
+}
+
+static uint32_t startmenu_calc_bg_hash(void) {
+  extern window_t windows[];
+  extern int window_count;
+  extern int window_z_order[];
+  extern int g_baked_wallpaper_valid;
+  extern int workspace_get_current(void);
+
+  startmenu_calc_pos();
+  uint32_t hash = 2166136261u;
+  int cur_ws = workspace_get_current();
+
+  hash = (hash ^ (uint32_t)cur_ws) * 16777619u;
+  hash = (hash ^ (uint32_t)g_baked_wallpaper_valid) * 16777619u;
+  hash = (hash ^ (uint32_t)window_count) * 16777619u;
+
+  rect_t menu_r = {card_x, card_y, CARD_W, CARD_H};
+
+  for (int i = 0; i < window_count; i++) {
+    int idx = window_z_order[i];
+    if (idx < 0 || idx >= 32) continue;
+    window_t *w = &windows[idx];
+    if (w->id == 0 || w->is_minimized || w->ws_hidden || (w->workspace != cur_ws && !w->is_sticky)) {
+      hash = (hash ^ ((uint32_t)idx << 16)) * 16777619u;
+      continue;
+    }
+    rect_t win_r = {w->x, w->y, w->width, w->height};
+    rect_t inter;
+    if (rect_intersect(menu_r, win_r, &inter)) {
+      hash = (hash ^ (uint32_t)w->id) * 16777619u;
+      hash = (hash ^ (uint32_t)w->x) * 16777619u;
+      hash = (hash ^ (uint32_t)w->y) * 16777619u;
+      hash = (hash ^ (uint32_t)w->width) * 16777619u;
+      hash = (hash ^ (uint32_t)w->height) * 16777619u;
+      hash = (hash ^ (uint32_t)w->opacity) * 16777619u;
+      hash = (hash ^ (uint32_t)w->fading_mode) * 16777619u;
+      hash = (hash ^ (uint32_t)i) * 16777619u;
     }
   }
-  
-  // 3. Vertical Blur
-  for (int y = 0; y < dh; y++) {
-    for (int x = 0; x < dw; x++) {
-      int r = 0, g = 0, b = 0, count = 0;
-      for (int dy = -3; dy <= 3; dy++) {
-        int ny = y + dy;
-        if (ny >= 0 && ny < dh) {
-          uint32_t p = blur_buf[ny * dw + x];
-          r += (p >> 16) & 0xFF;
-          g += (p >> 8) & 0xFF;
-          b += p & 0xFF;
-          count++;
-        }
-      }
-      down_buf[y * dw + x] = 0xFF000000 | ((r/count) << 16) | ((g/count) << 8) | (b/count);
-    }
-  }
-  
-  // 4. Upsample nearest neighbor back to surface
-  for (int y = 0; y < h; y++) {
-    int sy = y / 4;
-    for (int x = 0; x < w; x++) {
-      int sx = x / 4;
-      surface[y * w + x] = down_buf[sy * dw + sx];
-    }
+  return hash;
+}
+
+void startmenu_invalidate_glass_if_intersect(int x, int y, int w, int h) {
+  if (sm_internal_invalidation) return;
+  if (!menu_active && !menu_closing) return;
+
+  startmenu_calc_pos();
+  rect_t r = {x, y, w, h};
+  rect_t menu_r = {card_x, card_y, CARD_W, CARD_H};
+  rect_t inter;
+  if (rect_intersect(r, menu_r, &inter)) {
+    startmenu_invalidate_glass();
   }
 }
 
+void startmenu_invalidate_glass(void) {
+  if (!startmenu_is_active()) return;
+  startmenu_calc_pos();
+  glass_cache_valid = 0;
+  surface_dirty = 1;
+  int cy = (int)anim_y.current_val;
+  int min_y = (cy < card_y) ? cy : card_y;
+  int max_y = (cy > card_y) ? cy : card_y;
+
+  sm_internal_invalidation = 1;
+  compositor_invalidate_rect(card_x - 2, min_y - 2, CARD_W + 4, (max_y - min_y) + CARD_H + 4);
+  sm_internal_invalidation = 0;
+
+  extern int ui_dirty;
+  ui_dirty = 1;
+}
+
+// --- DRAW TO FRAMEBUFFER ---
 void startmenu_draw(uint32_t *buffer, rect_t clip) {
-  if (!startmenu_is_active() || !startmenu_surface) return;
+  if (!startmenu_is_active()) return;
+  startmenu_calc_pos();
 
-  float p = anim_p.current_val;
-  int start_y_abs = 24;
-  int menu_y_offset = (int)((1.0f - p) * 50.0f); // Icons slide up 50px
+  int cur_alpha = (int)anim_alpha.current_val;
+  if (cur_alpha <= 0 && menu_closing) return;
+  if (cur_alpha < 0) cur_alpha = 0;
+  if (cur_alpha > 255) cur_alpha = 255;
 
-  // 1. Capture and Blur Background (ONCE per activation for performance)
-  if (!blur_cache_valid && blurred_bg_surface) {
-    // Copy unblurred screen state to our surface
-    for (int y = 0; y < menu_h; y++) {
-      memcpy(&blurred_bg_surface[y * menu_w], &buffer[(start_y_abs + y) * screen_width], menu_w * 4);
-    }
-    // Perform ultra-fast isolated downsample blur!
-    // This entirely prevents backbuffer corruption and neon tearing glitches.
-    startmenu_fast_blur(blurred_bg_surface, menu_w, menu_h);
-    blur_cache_valid = 1;
-  }
+  int cy = (int)anim_y.current_val;
+  rect_t card_r = {card_x, cy, CARD_W, CARD_H};
+  rect_t overlap;
+  if (!rect_intersect(clip, card_r, &overlap)) return;
 
-  // 2. Draw Blurred Background with Increasing Opacity
-  if (blurred_bg_surface && blur_cache_valid) {
-    uint8_t blur_opacity = (uint8_t)(p * 255.0f);
-    for (int y = 0; y < menu_h; y++) {
-      int dst_y = start_y_abs + y;
-      if (dst_y < clip.y || dst_y >= clip.y + clip.h) continue;
-      
-      uint32_t *src_row = &blurred_bg_surface[y * menu_w];
-      uint32_t *dst_row = &buffer[dst_y * screen_width];
-      
-      for (int x = 0; x < menu_w; x++) {
-        if (x < clip.x || x >= clip.x + clip.w) continue;
-        uint32_t bg_px = src_row[x];
-        uint32_t dst_px = dst_row[x];
-        
-        // Blend blurred bg over current bg based on animation progress
-        uint32_t r = (((bg_px >> 16) & 0xFF) * blur_opacity + ((dst_px >> 16) & 0xFF) * (255 - blur_opacity)) >> 8;
-        uint32_t g = (((bg_px >> 8) & 0xFF) * blur_opacity + ((dst_px >> 8) & 0xFF) * (255 - blur_opacity)) >> 8;
-        uint32_t b = ((bg_px & 0xFF) * blur_opacity + (dst_px & 0xFF) * (255 - blur_opacity)) >> 8;
-        dst_row[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-      }
+  if (glass_cache_valid) {
+    uint32_t cur_hash = startmenu_calc_bg_hash();
+    if (cur_hash != sm_last_bg_hash) {
+      glass_cache_valid = 0;
+      surface_dirty = 1;
     }
   }
 
-  // 2. Translucent Overlay (Fading in)
-  uint32_t overlay_alpha = (uint32_t)(p * 160.0f); // Max 160/255 opacity
-  uint32_t overlay_col = (overlay_alpha << 24) | (COL_BG & 0x00FFFFFF);
-  
-  for (int y = start_y_abs; y < start_y_abs + menu_h; y++) {
-    if (y < clip.y || y >= clip.y + clip.h) continue;
-    uint32_t *row = &buffer[y * screen_width];
-    for (int x = 0; x < screen_width; x++) {
-      if (x < clip.x || x >= clip.x + clip.w) continue;
-      // Simple alpha blend
-      uint32_t dst = row[x];
-      uint32_t r = (((overlay_col >> 16) & 0xFF) * overlay_alpha + ((dst >> 16) & 0xFF) * (255 - overlay_alpha)) >> 8;
-      uint32_t g = (((overlay_col >> 8) & 0xFF) * overlay_alpha + ((dst >> 8) & 0xFF) * (255 - overlay_alpha)) >> 8;
-      uint32_t b = ((overlay_col & 0xFF) * overlay_alpha + (dst & 0xFF) * (255 - overlay_alpha)) >> 8;
-      row[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+  if (!glass_cache_valid) {
+    int full_covered = (clip.x <= card_x && clip.y <= card_y &&
+                        clip.x + clip.w >= card_x + CARD_W &&
+                        clip.y + clip.h >= card_y + CARD_H);
+    if (full_covered) {
+      startmenu_rebuild_glass(buffer);
+    } else {
+      sm_internal_invalidation = 1;
+      compositor_invalidate_rect(card_x - 2, card_y - 2, CARD_W + 4, CARD_H + 4);
+      sm_internal_invalidation = 0;
+      extern int ui_dirty;
+      ui_dirty = 1;
     }
   }
 
-  // 3. Foreground (Icons) - Sliding Up & Fading In
-  uint8_t icon_alpha = (uint8_t)(p * 255.0f);
-  
-  // Draw hover overlay on hovered item BEFORE icons (so it acts as a background highlight)
-  if (hovered_item >= 0 && icon_alpha > 0) {
-    int cell_w_loc = (menu_w - PADDING * 2) / GRID_COLS;
-    int grid_y_h = 60 + SEARCH_H + 60;
-    int col = hovered_item % GRID_COLS;
-    int row = hovered_item / GRID_COLS;
-    int hw = ICON_SIZE + 24;
-    int hh = ICON_SIZE + 42;
-    int hx = PADDING + col * cell_w_loc + (cell_w_loc - hw) / 2;
-    int hy = grid_y_h + row * CELL_H - 10;
-
-    for (int oy = 0; oy < hh; oy++) {
-      int dst_y = start_y_abs + hy + oy - menu_y_offset;
-      if (dst_y < clip.y || dst_y >= clip.y + clip.h) continue;
-      if (dst_y < start_y_abs || dst_y >= start_y_abs + menu_h) continue;
-      
-      uint32_t *dst_row = &buffer[dst_y * screen_width];
-      for (int ox = 0; ox < hw; ox++) {
-        int dst_x = hx + ox;
-        if (dst_x < clip.x || dst_x >= clip.x + clip.w) continue;
-        
-        uint32_t dst = dst_row[dst_x];
-        // Windows-like hover: subtle white overlay (opacity ~12%)
-        uint32_t hover_a = 32; 
-        uint32_t cr = (((255) * hover_a + ((dst >> 16) & 0xFF) * (255 - hover_a)) / 255);
-        uint32_t cg = (((255) * hover_a + ((dst >> 8) & 0xFF) * (255 - hover_a)) / 255);
-        uint32_t cb = (((255) * hover_a + (dst & 0xFF) * (255 - hover_a)) / 255);
-        dst_row[dst_x] = 0xFF000000 | (cr << 16) | (cg << 8) | cb;
-      }
-    }
+  if (surface_dirty) {
+    startmenu_render_all();
   }
 
-  if (icon_alpha > 0) {
-    for (int y = 0; y < menu_h; y++) {
-      int dst_y = start_y_abs + y - menu_y_offset; // Apply slide offset
-      if (dst_y < start_y_abs || dst_y >= start_y_abs + menu_h) continue;
-      if (dst_y < clip.y || dst_y >= clip.y + clip.h) continue;
+  if (!startmenu_composed) return;
 
-      uint32_t *src_row = &startmenu_surface[y * menu_w];
-      uint32_t *dst_row = &buffer[dst_y * screen_width];
+  extern void gfx_blend_rect(uint32_t *dst, const uint32_t *src, uint8_t global_alpha,
+                             int w, int h, int dst_pitch, int src_pitch);
 
-      for (int x = 0; x < menu_w; x++) {
-        if (x < clip.x || x >= clip.x + clip.w) continue;
-        uint32_t spx = src_row[x];
-        uint32_t sa = (spx >> 24) & 0xFF;
-        if (sa == 0) continue;
-
-        // Combine surface alpha with global fade-in
-        uint32_t final_a = (sa * icon_alpha) / 255;
-        uint32_t dpx = dst_row[x];
-        uint32_t r = (((spx >> 16) & 0xFF) * final_a + ((dpx >> 16) & 0xFF) * (255 - final_a)) / 255;
-        uint32_t g = (((spx >> 8) & 0xFF) * final_a + ((dpx >> 8) & 0xFF) * (255 - final_a)) / 255;
-        uint32_t b = ((spx & 0xFF) * final_a + (dpx & 0xFF) * (255 - final_a)) / 255;
-        dst_row[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-      }
-    }
-  }
+  int surf_off_x = overlap.x - card_r.x;
+  int surf_off_y = overlap.y - card_r.y;
+  uint32_t *src_start = &startmenu_composed[surf_off_y * CARD_W + surf_off_x];
+  uint32_t *dst_start = &buffer[overlap.y * screen_width + overlap.x];
+  gfx_blend_rect(dst_start, src_start, (uint8_t)cur_alpha, overlap.w, overlap.h, screen_width, CARD_W);
 }
 
+// --- OPEN / CLOSE ---
+void startmenu_show(int x, int y) {
+  (void)x; (void)y;
+  extern int ui_dirty;
+  startmenu_calc_pos();
+
+  if (!startmenu_glass) {
+    startmenu_glass = (uint32_t *)kmalloc(CARD_W * CARD_H * 4);
+  }
+  if (!startmenu_composed) {
+    startmenu_composed = (uint32_t *)kmalloc(CARD_W * CARD_H * 4);
+  }
+
+  if (!menu_active && !menu_closing) {
+    // Open — buttery smooth slide-up + fade-in animation (180ms ease-out cubic)
+    menu_active = 1;
+    menu_closing = 0;
+    start_menu_open = 1;
+    glass_cache_valid = 0;
+    surface_dirty = 1;
+    hovered_item = -1;
+    anim_y.current_val = (float)(card_y + 30);
+    anim_alpha.current_val = 0.0f;
+    anim_start(&anim_y, (float)(card_y + 30), (float)card_y, 0.18f, EASE_OUT_CUBIC);
+    anim_start(&anim_alpha, 0.0f, 255.0f, 0.18f, EASE_OUT_CUBIC);
+    sm_internal_invalidation = 1;
+    compositor_invalidate_rect(card_x - 2, card_y - 2, CARD_W + 4, CARD_H + 30 + 4);
+    sm_internal_invalidation = 0;
+  } else if (menu_closing) {
+    // Seamless reverse to open if interrupted while closing
+    menu_closing = 0;
+    menu_active = 1;
+    start_menu_open = 1;
+    anim_start(&anim_y, anim_y.current_val, (float)card_y, 0.15f, EASE_OUT_CUBIC);
+    anim_start(&anim_alpha, anim_alpha.current_val, 255.0f, 0.15f, EASE_OUT_CUBIC);
+    sm_internal_invalidation = 1;
+    compositor_invalidate_rect(card_x - 2, card_y - 2, CARD_W + 4, CARD_H + 30 + 4);
+    sm_internal_invalidation = 0;
+  } else {
+    // Close — snappy slide-down + fade-out animation (140ms ease-in quad)
+    menu_closing = 1;
+    hovered_item = -1;
+    anim_start(&anim_y, anim_y.current_val, (float)(card_y + 30), 0.14f, EASE_IN_QUAD);
+    anim_start(&anim_alpha, anim_alpha.current_val, 0.0f, 0.14f, EASE_IN_QUAD);
+    sm_internal_invalidation = 1;
+    compositor_invalidate_rect(card_x - 2, card_y - 2, CARD_W + 4, CARD_H + 30 + 4);
+    sm_internal_invalidation = 0;
+  }
+
+  ui_dirty = 1;
+}
+
+// --- MOUSE HANDLING ---
 int startmenu_handle_mouse(int mx, int my, int buttons) {
   static int sm_last_btn = 0;
   int down_edge = (buttons & 1) && !(sm_last_btn & 1);
   sm_last_btn = buttons;
-  if (!startmenu_is_active() || menu_closing) return 0;
 
-  int sy = 24;
-  if (my < sy || my >= sy + menu_h) {
-    if (down_edge) startmenu_show(0, 0);
-    return 0;
+  if (!startmenu_is_active() || menu_closing) return 0;
+  startmenu_calc_pos();
+
+  int cy = (int)anim_y.current_val;
+  int in_card = (mx >= card_x && mx < card_x + CARD_W &&
+                 my >= cy && my < cy + CARD_H);
+
+  if (!in_card) {
+    if (down_edge) {
+      startmenu_show(0, 0); // Click outside triggers smooth close animation
+      return 1;
+    }
+    return 0; // Let dock or other UI receive hover/clicks
   }
 
-  int lx = mx;
-  int ly = my - sy;
+  int lx = mx - card_x;
+  int ly = my - cy;
 
-  int cell_w = (menu_w - PADDING * 2) / GRID_COLS;
-  int grid_y = 60 + SEARCH_H + 60;
+  // Check Shut Down button
+  int footer_y = CARD_H - 46;
+  int sdw = font_get_string_width("Shut Down", 14);
+  if (ly >= footer_y && lx >= CARD_W - PAD_X - sdw - 10 && lx <= CARD_W - PAD_X + 10) {
+    if (down_edge) {
+      startmenu_show(0, 0);
+      extern void taskbar_shutdown(void);
+      taskbar_shutdown();
+      return 1;
+    }
+  }
+
+  // Check app grid hover/click
+  int cell_w = (CARD_W - PAD_X * 2) / GRID_COLS;
+  int grid_y = 20 + SEARCH_H + 18;
   int new_hover = -1;
+
   for (int i = 0; i < (int)PINNED_COUNT; i++) {
     int col = i % GRID_COLS;
     int row = i / GRID_COLS;
-    int ix = PADDING + col * cell_w;
-    int iy = grid_y + row * CELL_H;
-    if (lx >= ix && lx < ix + cell_w && ly >= iy && ly < iy + CELL_H) {
+    int cx = PAD_X + col * cell_w;
+    int c_y = grid_y + row * CELL_H;
+    if (lx >= cx && lx < cx + cell_w && ly >= c_y && ly < c_y + CELL_H) {
       new_hover = i;
       break;
     }
   }
 
   if (new_hover != hovered_item) {
-    int old_hover = hovered_item;
     hovered_item = new_hover;
-    
-    int hw = ICON_SIZE + 24;
-    int hh = ICON_SIZE + 42;
-
-    // Invalidate old hover area
-    if (old_hover >= 0) {
-      int col = old_hover % GRID_COLS;
-      int row = old_hover / GRID_COLS;
-      int hx = PADDING + col * cell_w + (cell_w - hw) / 2;
-      int hy = grid_y + row * CELL_H - 10;
-      compositor_invalidate_rect(hx, sy + hy, hw, hh);
-    }
-    
-    // Invalidate new hover area
-    if (new_hover >= 0) {
-      int col = new_hover % GRID_COLS;
-      int row = new_hover / GRID_COLS;
-      int hx = PADDING + col * cell_w + (cell_w - hw) / 2;
-      int hy = grid_y + row * CELL_H - 10;
-      compositor_invalidate_rect(hx, sy + hy, hw, hh);
-    }
+    surface_dirty = 1;
+    sm_internal_invalidation = 1;
+    compositor_invalidate_rect(card_x - 2, cy - 2, CARD_W + 4, CARD_H + 4);
+    sm_internal_invalidation = 0;
     extern int ui_dirty;
     ui_dirty = 1;
   }
 
   if (down_edge && hovered_item >= 0) {
     if (pinned_items[hovered_item].launch) {
-      pinned_items[hovered_item].launch();
+      void (*fn)() = pinned_items[hovered_item].launch;
       startmenu_show(0, 0);
+      fn();
     }
+    return 1;
   }
-  return 1;
-}
 
-int startmenu_get_x() { return 0; }
-int startmenu_get_y() { return 24; }
-int startmenu_get_w() { return menu_w; }
-int startmenu_get_h() { return menu_h; }
+  return 1; // Absorb mouse inside card
+}

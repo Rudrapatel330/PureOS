@@ -28,6 +28,8 @@ void remove_cursor(void);
 // Init
 void init_ps2_mouse(void);
 uint64_t mouse_callback(registers_t *regs); // ISR callback
+void receive_mouse_byte(uint8_t byte);
+void mouse_feed_event(int dx, int dy, int buttons, int scroll);
 
 // IO helpers
 void mouse_wait(uint8_t type);

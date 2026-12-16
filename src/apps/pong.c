@@ -5,8 +5,12 @@
 #include "../kernel/window.h"
 
 extern void *kmalloc_ap(size_t size, uint32_t *phys);
-extern void ac97_play_pcm(const void *data, uint32_t size, uint32_t sample_rate, uint8_t bits, uint8_t channels);
+extern void audio_play_pcm(const void *data, uint32_t size, uint32_t sample_rate, uint8_t bits, uint8_t channels);
 extern uint8_t key_state[256]; // From keyboard.c - tracks held keys
+
+/* Rust general-purpose FPS limiter + dirty rect (slot 1 = pong, 60 FPS) */
+extern int accel_should_update(unsigned int slot, unsigned int fps);
+extern void compositor_invalidate_rect(int x, int y, int w, int h);
 
 static uint32_t beep_wall_phys = 0;
 static uint32_t beep_paddle_phys = 0;
@@ -70,11 +74,11 @@ static void reset_ball(pong_app_t *app) {
 static void trigger_sound(pong_app_t *app, uint32_t freq_type) {
     (void)app;
     if (freq_type == 226 && beep_wall_phys) {
-        ac97_play_pcm((const void *)(uintptr_t)beep_wall_phys, beep_wall_size, 48000, 16, 2);
+        audio_play_pcm((const void *)(uintptr_t)beep_wall_phys, beep_wall_size, 48000, 16, 2);
     } else if (freq_type == 459 && beep_paddle_phys) {
-        ac97_play_pcm((const void *)(uintptr_t)beep_paddle_phys, beep_paddle_size, 48000, 16, 2);
+        audio_play_pcm((const void *)(uintptr_t)beep_paddle_phys, beep_paddle_size, 48000, 16, 2);
     } else if (freq_type == 490 && beep_score_phys) {
-        ac97_play_pcm((const void *)(uintptr_t)beep_score_phys, beep_score_size, 48000, 16, 2);
+        audio_play_pcm((const void *)(uintptr_t)beep_score_phys, beep_score_size, 48000, 16, 2);
     }
 }
 
@@ -83,6 +87,9 @@ void pong_update(window_t *win) {
   if (!app) return;
 
   if (app->mode == 0) return;
+
+  // Cap pong at 60 FPS — prevents it from slamming CPU at thousands of ticks/sec
+  if (!accel_should_update(1, 60)) return;
   
   // Continuous paddle movement by polling held keys directly
   float paddle_speed = 8.0f;
@@ -211,8 +218,8 @@ void pong_update(window_t *win) {
   if (app->p2_y > win->height - app->paddle_h) app->p2_y = win->height - app->paddle_h;
 
   win->needs_redraw = 1;
-  extern int ui_dirty;
-  ui_dirty = 1;
+  // Only redraw the pong window area, not the entire screen
+  compositor_invalidate_rect(win->x, win->y, win->width, win->height);
 }
 
 void pong_draw(window_t *win) {
@@ -277,9 +284,13 @@ void pong_draw(window_t *win) {
 void pong_on_mouse(window_t *win, int mx, int my, int buttons) {
   pong_app_t *app = get_pong(win);
   if (!app) return;
+
+  static int prev_pong_btn = 0;
+  int is_click = (buttons & 1) && !(prev_pong_btn & 1);
+  prev_pong_btn = buttons;
   
   if (app->mode == 0) {
-      if (buttons & 1) { // Left click
+      if (is_click) {
           if (mx >= win->width/2 - 70 && mx <= win->width/2 + 70) {
               if (my >= win->height/2 - 10 && my <= win->height/2 + 20) {
                   app->mode = 1;
@@ -325,6 +336,7 @@ static void pong_on_close(void *w) {
 void pong_init() {
   window_t *win = winmgr_create_window(-1, -1, 500, 350, "Pong");
   if (!win) return;
+  winmgr_set_window_size_limits(win, 450, 320, 0, 0);
 
   pong_app_t *app = (pong_app_t *)kmalloc(sizeof(pong_app_t));
   if (!app) {

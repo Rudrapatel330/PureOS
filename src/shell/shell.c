@@ -8,11 +8,19 @@
 #include "../drivers/vga.h"
 #include "../fs/fs.h"
 #include "../fs/vfs.h"
+#include "../fs/page_cache.h"
 #include "../kernel/heap.h"
 #include "../kernel/string.h"
 #include "../kernel/task.h"
+#include "../kernel/sched.h"
+#include "../kernel/hal/smp.h"
+#include "../kernel/hal/tlb.h"
+#include "../kernel/hal/paging.h"
+#include "../kernel/memmap.h"
+#include "../kernel/vm.h"
 #include "../net/net.h"
 #include "../drivers/speaker.h"
+#include "../drivers/usb/mtp.h"
 
 #include "../kernel/mail_core.h"
 #include "../kernel/string.h"
@@ -28,7 +36,10 @@ static char shell_cwd[128] = "/";
 
 void shell_print_wrapper(int x, int y, const char *str, uint32_t color) {
   if (current_shell_window) {
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags));
     terminal_print((window_t *)current_shell_window, str);
+    __asm__ volatile("push %0; popfq" ::"r"(rflags));
   } else {
     vga_puts(x, y, str, color);
   }
@@ -37,6 +48,15 @@ void shell_print_wrapper(int x, int y, const char *str, uint32_t color) {
 // Redirect vga_puts to wrapper
 #undef vga_puts
 #define vga_puts(x, y, str, color) shell_print_wrapper(x, y, str, color)
+
+void shell_print_output(const char *text) {
+  if (current_shell_window) {
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags));
+    terminal_print((window_t *)current_shell_window, text);
+    __asm__ volatile("push %0; popfq" ::"r"(rflags));
+  }
+}
 
 void cmd_info() {
   vga_puts(0, -1, "==========================\n", text_color);
@@ -74,11 +94,21 @@ void cmd_help() {
   vga_puts(0, -1, "  echo t > file - Write to file\n", text_color);
   vga_puts(0, -1, "  clear         - Clear terminal\n", text_color);
   vga_puts(0, -1, "  info          - System information\n", text_color);
+  vga_puts(0, -1, "  ipconfig      - Show network config\n", text_color);
   vga_puts(0, -1, "  reboot        - Restart PC\n", text_color);
   vga_puts(0, -1, "  exec [file]   - Run ELF program\n", text_color);
   vga_puts(0, -1, "  taskmgr       - Open Task Manager\n", text_color);
   vga_puts(0, -1, "  mail          - Open PureOS Mail\n", text_color);
   vga_puts(0, -1, "  nice [pid][p] - Set priority\n", text_color);
+  vga_puts(0, -1, "  dbg tlb       - TLB, COW, demand paging & VM Statistics\n", text_color);
+  vga_puts(0, -1, "  dbg frames    - Physical frame allocator & refcount telemetry\n", text_color);
+  vga_puts(0, -1, "  dbg pagecache - Unified Inode Page Cache telemetry\n", text_color);
+  vga_puts(0, -1, "  dbg signal    - Real Signal Delivery & Sigreturn Telemetry\n", text_color);
+  vga_puts(0, -1, "=== Phone (USB MTP) ===\n", text_color);
+  vga_puts(0, -1, "  phone status  - Check phone connection\n", text_color);
+  vga_puts(0, -1, "  phone ls [id] - List phone files\n", text_color);
+  vga_puts(0, -1, "  phone pull <id> [file] - Download from phone\n", text_color);
+  vga_puts(0, -1, "  phone push <file> [id] - Upload to phone\n", text_color);
   vga_puts(0, -1, "Keys: Up/Down=History Tab=Complete\n", text_color);
 }
 
@@ -105,6 +135,62 @@ void cmd_writetest(void) {
   } else {
     vga_puts(0, -1, "test.txt write FAILED\n", 0xFF0000);
   }
+}
+
+// Format an IP (little-endian per octet, see make_ip) as dotted quad
+static void ip_to_str(uint32_t ip, char *out) {
+  k_itoa(ip & 0xFF, out);
+  strcat(out, ".");
+  char buf[16];
+  k_itoa((ip >> 8) & 0xFF, buf);
+  strcat(out, buf);
+  strcat(out, ".");
+  k_itoa((ip >> 16) & 0xFF, buf);
+  strcat(out, buf);
+  strcat(out, ".");
+  k_itoa((ip >> 24) & 0xFF, buf);
+  strcat(out, buf);
+}
+
+void cmd_ipconfig() {
+  vga_puts(0, -1, "==========================\n", 0x00FFFF);
+  vga_puts(0, -1, "        ipconfig          \n", 0x00FFFF);
+  vga_puts(0, -1, "==========================\n", 0x00FFFF);
+
+  vga_puts(0, -1, "Ethernet adapter vnic0:\n", 0xFFFFFF);
+  vga_puts(0, -1, "  MAC Address:        ", 0xFFFFFF);
+  for (int i = 0; i < 6; i++) {
+    char buf[8];
+    char hex[] = "0123456789ABCDEF";
+    buf[0] = hex[(net_cfg.mac[i] >> 4) & 0xF];
+    buf[1] = hex[net_cfg.mac[i] & 0xF];
+    buf[2] = 0;
+    vga_puts(0, -1, buf, 0x00FF00);
+    if (i < 5)
+      vga_puts(0, -1, "-", 0x00FF00);
+  }
+  vga_puts(0, -1, "\n", 0xFFFFFF);
+
+  char buf[64];
+  vga_puts(0, -1, "  IPv4 Address:       ", 0xFFFFFF);
+  ip_to_str(net_cfg.ip, buf);
+  vga_puts(0, -1, buf, 0x00FF00);
+  vga_puts(0, -1, "\n", 0xFFFFFF);
+
+  vga_puts(0, -1, "  Subnet Mask:        ", 0xFFFFFF);
+  ip_to_str(net_cfg.mask, buf);
+  vga_puts(0, -1, buf, 0x00FF00);
+  vga_puts(0, -1, "\n", 0xFFFFFF);
+
+  vga_puts(0, -1, "  Default Gateway:    ", 0xFFFFFF);
+  ip_to_str(net_cfg.gateway, buf);
+  vga_puts(0, -1, buf, 0x00FF00);
+  vga_puts(0, -1, "\n", 0xFFFFFF);
+
+  vga_puts(0, -1, "  DNS Servers:        ", 0xFFFFFF);
+  ip_to_str(net_cfg.dns, buf);
+  vga_puts(0, -1, buf, 0x00FF00);
+  vga_puts(0, -1, "\n", 0xFFFFFF);
 }
 
 // Helper: build full path from CWD + relative/absolute input
@@ -137,6 +223,8 @@ void shell_execute(void *win, char *input) {
     cmd_help();
   } else if (strcmp(cmd, "info") == 0) {
     cmd_info();
+  } else if (strcmp(cmd, "ipconfig") == 0) {
+    cmd_ipconfig();
   } else if (strcmp(cmd, "clear") == 0) {
     if (win) {
       extern void terminal_clear();
@@ -152,6 +240,10 @@ void shell_execute(void *win, char *input) {
     while (good & 0x02)
       good = inb(0x64);
     outb(0x64, 0xFE);
+  } else if (strcmp(cmd, "shutdown") == 0 || strcmp(cmd, "poweroff") == 0) {
+    vga_puts(0, -1, "Shutting down...\n", text_color);
+    extern void acpi_shutdown(void);
+    acpi_shutdown();
   } else if (strcmp(cmd, "rm") == 0) {
     char *path_arg = strtok(NULL, " ");
     if (!path_arg) {
@@ -195,9 +287,19 @@ void shell_execute(void *win, char *input) {
     uint32_t *ptr = (uint32_t *)0xFFFFFFFF;
     volatile uint32_t val = *ptr;
     (void)val;
+  } else if (strcmp(cmd, "crash") == 0) {
+    // Deliberate null-deref to test crash recovery. Runs inside the terminal's
+    // key handler (a guarded app callback), so the terminal task gets killed
+    // instead of the whole OS halting.
+    vga_puts(0, -1, "Deliberately crashing this app (crash recovery test)...\n",
+             text_color);
+    *(volatile uint32_t *)0x0 = 0xDEAD;
   } else if (strcmp(cmd, "taskmgr") == 0) {
     extern void taskmgr_init();
     taskmgr_init();
+  } else if (strcmp(cmd, "purepoint") == 0 || strcmp(cmd, "ppt") == 0) {
+    extern void purepoint_init();
+    purepoint_init();
   } else if (strcmp(cmd, "mail") == 0) {
     mail_app_init();
   } else if (strcmp(cmd, "mkdir") == 0) {
@@ -221,9 +323,26 @@ void shell_execute(void *win, char *input) {
     }
     char full[128];
     resolve_path(path_arg, full);
-    extern int elf_load_file(const char *path);
-    if (elf_load_file(full)) {
-      vga_puts(0, -1, "Process started.\n", 0x00FF00);
+    char *argv[32];
+    argv[0] = path_arg;
+    int argc = 1;
+    char *arg;
+    while ((arg = strtok(NULL, " ")) != NULL && argc < 31) {
+      argv[argc++] = arg;
+    }
+    argv[argc] = NULL;
+    int pid = spawn_user_program(full, argv, 0);
+    if (pid > 0) {
+      if (current_shell_window == 0) {
+        int status = 0;
+        task_waitpid(pid, &status, 0);
+      } else {
+        char b[16];
+        k_itoa(pid, b);
+        terminal_print((window_t *)current_shell_window, "[Process started, PID ");
+        terminal_print((window_t *)current_shell_window, b);
+        terminal_print((window_t *)current_shell_window, "]\n");
+      }
     } else {
       vga_puts(0, -1, "Error: Failed to load ELF.\n", 0xFF0000);
     }
@@ -237,6 +356,446 @@ void shell_execute(void *win, char *input) {
       vga_puts(0, -1, "Priority set.\n", 0x00FF00);
     } else {
       vga_puts(0, -1, "Usage: nice [pid] [priority]\n", 0xFF0000);
+    }
+  } else if (strcmp(cmd, "dbg") == 0) {
+    char *sub = strtok(NULL, " ");
+    if (!sub) {
+      vga_puts(0, -1, "Usage: dbg [tasks|sched|schedtest|smp|tlb|frames|pagecache|signal]\n", 0xFF0000);
+      return;
+    }
+    if (strcmp(sub, "tasks") == 0) {
+      task_t *cur = get_current_task();
+      if (!cur) {
+        vga_puts(0, -1, "No tasks.\n", text_color);
+      } else {
+        vga_puts(0, -1, "PID  PRI  POL  LEN  STATE  NAME\n", text_color);
+        vga_puts(0, -1, "---- ---- ---- ---- ------ ----\n", text_color);
+        task_t *t = cur;
+        char buf[64];
+        do {
+          k_itoa(t->id, buf);
+          vga_puts(0, -1, buf, text_color);
+          vga_puts(0, -1, "    ", text_color);
+
+          k_itoa(t->priority, buf);
+          vga_puts(0, -1, buf, text_color);
+          vga_puts(0, -1, "    ", text_color);
+
+          if (!t->is_batch) {
+            vga_puts(0, -1, "MLFQ ", text_color);
+          } else {
+            switch (g_sched_policy) {
+              case SCHED_FIFO:    vga_puts(0, -1, "FIFO ", text_color); break;
+              case SCHED_SJF:     vga_puts(0, -1, "SJF  ", text_color); break;
+              case SCHED_RR:      vga_puts(0, -1, "RR   ", text_color); break;
+              case SCHED_LOTTERY: vga_puts(0, -1, "LOT  ", text_color); break;
+              case SCHED_STRIDE:  vga_puts(0, -1, "STR  ", text_color); break;
+              default:            vga_puts(0, -1, "MLFQ ", text_color); break;
+            }
+          }
+
+          if (t->is_batch) {
+            k_itoa(t->sched_length, buf);
+            vga_puts(0, -1, buf, text_color);
+          } else {
+            vga_puts(0, -1, "-", text_color);
+          }
+          vga_puts(0, -1, "    ", text_color);
+
+          const char *states[] = {"RUN", "RDY", "BLK", "STP", "ZMB"};
+          if (t->state >= 0 && t->state <= 4)
+            vga_puts(0, -1, states[t->state], text_color);
+          else
+            vga_puts(0, -1, "???", text_color);
+          vga_puts(0, -1, "    ", text_color);
+
+          vga_puts(0, -1, t->name, text_color);
+          vga_puts(0, -1, "\n", text_color);
+          t = t->next;
+        } while (t && t != cur);
+      }
+    } else if (strcmp(sub, "smp") == 0) {
+      extern int num_cpus;
+      extern volatile int active_cpus;
+      extern uint64_t sched_migrations;
+      char buf[32];
+      vga_puts(0, -1, "SMP Status:\n", 0x00FFFF);
+      vga_puts(0, -1, "  num_cpus: ", text_color);
+      k_itoa(num_cpus, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "  active_cpus: ", text_color);
+      k_itoa(active_cpus, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "  migrations: ", text_color);
+      k_itoa((int)sched_migrations, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n", text_color);
+
+      for (int i = 0; i < num_cpus && i < MAX_CPUS; i++) {
+        vga_puts(0, -1, "  CPU", text_color);
+        k_itoa(i, buf);
+        vga_puts(0, -1, buf, text_color);
+        vga_puts(0, -1, ": ", text_color);
+        task_t *cur = cpu_cores[i].current_task;
+        if (cur) {
+          vga_puts(0, -1, cur->name, 0xFFFF00);
+          vga_puts(0, -1, " (pid ", text_color);
+          k_itoa(cur->id, buf);
+          vga_puts(0, -1, buf, text_color);
+          vga_puts(0, -1, ")", text_color);
+        } else {
+          vga_puts(0, -1, "none", text_color);
+        }
+
+        int ready_count = 0;
+        if (task_queue) {
+          task_t *t = task_queue;
+          do {
+            if (t->state == TASK_READY && (t->last_cpu == i || (t->last_cpu < 0 && t->home_cpu == i))) {
+              ready_count++;
+            }
+            t = t->next;
+          } while (t != task_queue);
+        }
+        vga_puts(0, -1, "  [Affinity READY: ", text_color);
+        k_itoa(ready_count, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, "]\n", text_color);
+      }
+    } else if (strcmp(sub, "tlb") == 0) {
+      char buf[32];
+      vga_puts(0, -1, "TLB & VM Statistics:\n", 0x00FFFF);
+      vga_puts(0, -1, "  tlb_invlpg_count: ", text_color);
+      k_itoa((int)tlb_invlpg_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  tlb_full_flush_count: ", text_color);
+      k_itoa((int)tlb_full_flush_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  tlb_context_switch_flush_count: ", text_color);
+      k_itoa((int)tlb_context_switch_flush_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  cow_fork_count: ", text_color);
+      k_itoa((int)cow_fork_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  cow_break_count: ", text_color);
+      k_itoa((int)cow_break_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  demand_fault_count: ", text_color);
+      k_itoa((int)demand_fault_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  demand_page_alloc_count: ", text_color);
+      k_itoa((int)demand_page_alloc_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  frame_live: ", text_color);
+      k_itoa((int)frame_live, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n", text_color);
+
+      task_t *cur = get_current_task();
+      if (cur && cur->pagedir) {
+        int user_pages = vm_count_present(cur->pagedir, 0, 0xC0000000);
+        int cow_pages = vm_count_cow(cur->pagedir);
+        int lazy_regions = vm_count_regions(cur);
+        uint64_t lazy_bytes = vm_region_total_bytes(cur);
+        vga_puts(0, -1, "  Current task user pages: ", text_color);
+        k_itoa(user_pages, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, " (", text_color);
+        k_itoa(user_pages * 4, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, " KB)\n", text_color);
+        vga_puts(0, -1, "  Current task COW pages:  ", text_color);
+        k_itoa(cow_pages, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, "\n", text_color);
+        vga_puts(0, -1, "  Current task lazy regions: ", text_color);
+        k_itoa(lazy_regions, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, " (", text_color);
+        k_itoa((int)(lazy_bytes / 1024), buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, " KB reserved)\n", text_color);
+        int file_regions = vm_count_file_regions(cur);
+        vga_puts(0, -1, "  Current task file regions: ", text_color);
+        k_itoa(file_regions, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, "\n", text_color);
+        vm_print_stats(cur->pagedir);
+      }
+    } else if (strcmp(sub, "frames") == 0) {
+      char buf[32];
+      vga_puts(0, -1, "Frame Allocator Telemetry:\n", 0x00FFFF);
+      vga_puts(0, -1, "  frame_live: ", text_color);
+      k_itoa((int)frame_live, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, " (", text_color);
+      k_itoa((int)(frame_live * 4), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, " KB)\n", text_color);
+
+      vga_puts(0, -1, "  frame_alloc_count: ", text_color);
+      k_itoa((int)frame_alloc_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  frame_free_count:  ", text_color);
+      k_itoa((int)frame_free_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  as_teardown_count: ", text_color);
+      k_itoa((int)as_teardown_count, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  region_base: 0x", text_color);
+      k_itoa_hex(mem_frame_start, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  region_size: ", text_color);
+      k_itoa((int)(mem_frame_size / 1024 / 1024), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, " MB (", text_color);
+      k_itoa((int)(mem_frame_size >> 12), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, " frames)\n", text_color);
+    } else if (strcmp(sub, "pagecache") == 0) {
+      char buf[32];
+      vga_puts(0, -1, "Unified Inode Page Cache Telemetry:\n", 0x00FFFF);
+      vga_puts(0, -1, "  Cached Pages:        ", text_color);
+      k_itoa((int)page_cache_cached_pages, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, " (", text_color);
+      k_itoa((int)(page_cache_cached_pages * 4), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, " KB RAM)\n", text_color);
+
+      vga_puts(0, -1, "  Cache Hits:          ", text_color);
+      k_itoa((int)page_cache_hits, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Cache Misses:        ", text_color);
+      k_itoa((int)page_cache_misses, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Dirty Pages:         ", text_color);
+      k_itoa((int)page_cache_dirty_pages, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Readahead Prefetch:  ", text_color);
+      k_itoa((int)page_cache_readahead_pages, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Evicted Clean Pages: ", text_color);
+      k_itoa((int)page_cache_evicted_pages, buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n", text_color);
+    } else if (strcmp(sub, "signal") == 0) {
+      char buf[32];
+      task_t *cur = get_current_task();
+      vga_puts(0, -1, "Real Signal Delivery Engine Telemetry:\n", 0x00FFFF);
+      vga_puts(0, -1, "  Current Task PID:    ", text_color);
+      k_itoa((int)(cur ? cur->id : 0), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Pending Signals:     0x", text_color);
+      k_itoa_hex((uint32_t)(cur ? cur->sig_pending : 0), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Blocked Signals:     0x", text_color);
+      k_itoa_hex((uint32_t)(cur ? cur->sig_blocked : 0), buf);
+      vga_puts(0, -1, buf, 0x00FF00);
+      vga_puts(0, -1, "\n  Alternate Stack:     ", text_color);
+      if (cur && cur->sigaltstack_sp) {
+        vga_puts(0, -1, "Enabled (", 0x00FF00);
+        k_itoa((int)cur->sigaltstack_size, buf);
+        vga_puts(0, -1, buf, 0x00FF00);
+        vga_puts(0, -1, " bytes)\n", 0x00FF00);
+      } else {
+        vga_puts(0, -1, "Disabled\n", 0xAAAAAA);
+      }
+    } else if (strcmp(sub, "sched") == 0) {
+      char *pol = strtok(NULL, " ");
+      if (!pol) {
+        vga_puts(0, -1, "Current scheduling policy: ", text_color);
+        vga_puts(0, -1, sched_policy_name(sched_get_policy()), 0x00FFFF);
+        vga_puts(0, -1, "\n", text_color);
+      } else if (strcmp(pol, "mlfq") == 0) {
+        sched_set_policy(SCHED_MLFQ);
+        vga_puts(0, -1, "Policy set to MLFQ.\n", 0x00FF00);
+      } else if (strcmp(pol, "fifo") == 0) {
+        sched_set_policy(SCHED_FIFO);
+        vga_puts(0, -1, "Policy set to FIFO.\n", 0x00FF00);
+      } else if (strcmp(pol, "sjf") == 0) {
+        sched_set_policy(SCHED_SJF);
+        vga_puts(0, -1, "Policy set to SJF.\n", 0x00FF00);
+      } else if (strcmp(pol, "rr") == 0) {
+        sched_set_policy(SCHED_RR);
+        vga_puts(0, -1, "Policy set to RR.\n", 0x00FF00);
+      } else if (strcmp(pol, "lottery") == 0) {
+        sched_set_policy(SCHED_LOTTERY);
+        vga_puts(0, -1, "Policy set to LOTTERY.\n", 0x00FF00);
+      } else if (strcmp(pol, "stride") == 0) {
+        sched_set_policy(SCHED_STRIDE);
+        vga_puts(0, -1, "Policy set to STRIDE.\n", 0x00FF00);
+      } else {
+        vga_puts(0, -1, "Usage: dbg sched [mlfq|fifo|sjf|rr|lottery|stride]\n", 0xFF0000);
+      }
+    } else if (strcmp(sub, "schedtest") == 0) {
+      char *pol = strtok(NULL, " ");
+      if (!pol) {
+        vga_puts(0, -1, "Usage: dbg schedtest <mlfq|fifo|sjf|rr|lottery|stride> <len1[@t1]> [len2[@t2]...]\n", 0xFF0000);
+        return;
+      }
+      sched_policy_t target_pol = SCHED_MLFQ;
+      if (strcmp(pol, "mlfq") == 0) target_pol = SCHED_MLFQ;
+      else if (strcmp(pol, "fifo") == 0) target_pol = SCHED_FIFO;
+      else if (strcmp(pol, "sjf") == 0) target_pol = SCHED_SJF;
+      else if (strcmp(pol, "rr") == 0) target_pol = SCHED_RR;
+      else if (strcmp(pol, "lottery") == 0) target_pol = SCHED_LOTTERY;
+      else if (strcmp(pol, "stride") == 0) target_pol = SCHED_STRIDE;
+      else {
+        vga_puts(0, -1, "Usage: dbg schedtest <mlfq|fifo|sjf|rr|lottery|stride> <len1[@t1]> [len2[@t2]...]\n", 0xFF0000);
+        return;
+      }
+
+      int lengths[8];
+      int tickets[8];
+      int num_jobs = 0;
+      char *len_token = NULL;
+      while ((len_token = strtok(NULL, " ")) != NULL && num_jobs < 8) {
+        int l = atoi(len_token);
+        if (l <= 0) l = 1;
+        int tkt = 1;
+        char *at = strchr(len_token, '@');
+        if (at) {
+          tkt = atoi(at + 1);
+          if (tkt <= 0) tkt = 1;
+        }
+        lengths[num_jobs] = l;
+        tickets[num_jobs] = tkt;
+        num_jobs++;
+      }
+
+      if (num_jobs == 0) {
+        vga_puts(0, -1, "Usage: dbg schedtest <policy> <len1[@t1]> [len2[@t2]...len8]\n", 0xFF0000);
+        return;
+      }
+
+      sched_policy_t old_pol = sched_get_policy();
+      sched_set_policy(target_pol);
+      sched_stats_reset();
+
+      char buf[64];
+      vga_puts(0, -1, "Running Sched Test: Policy=", text_color);
+      vga_puts(0, -1, sched_policy_name(target_pol), 0x00FFFF);
+      vga_puts(0, -1, ", Jobs=", text_color);
+      k_itoa(num_jobs, buf);
+      vga_puts(0, -1, buf, text_color);
+      vga_puts(0, -1, "...\n", text_color);
+
+      extern void print_serial(const char *str);
+      print_serial("\n--- dbg schedtest: Policy=");
+      print_serial(sched_policy_name(target_pol));
+      print_serial(", Jobs=");
+      print_serial(buf);
+      print_serial(" ---\n");
+
+      int pids[8];
+      for (int i = 0; i < num_jobs; i++) {
+        char len_str[16];
+        k_itoa(lengths[i], len_str);
+        char *job_argv[3] = {"/job.exe", len_str, 0};
+        pids[i] = spawn_user_program_batch_share("/job.exe", job_argv, 0, lengths[i], tickets[i]);
+        if (pids[i] <= 0) {
+          vga_puts(0, -1, "Failed to spawn /job.exe\n", 0xFF0000);
+        }
+      }
+
+      for (int i = 0; i < num_jobs; i++) {
+        if (pids[i] > 0) {
+          int st = 0;
+          task_waitpid(pids[i], &st, 0);
+        }
+      }
+
+      // Calculate total quanta grants for WIN% calculation
+      uint32_t total_quanta = 0;
+      for (int i = 0; i < num_jobs; i++) {
+        sched_stat_t *st = sched_stat_get(pids[i]);
+        if (st) {
+          total_quanta += st->sched_quanta;
+        }
+      }
+
+      vga_puts(0, -1, "\nPID   LEN   TKT ARR(ms)  START(ms) FIN(ms)  TURN(ms) RESP(ms) WIN%\n", text_color);
+      vga_puts(0, -1, "----- ----- --- -------- --------- -------- -------- -------- ----\n", text_color);
+
+      print_serial("\nPID   LEN   TKT ARR(ms)  START(ms) FIN(ms)  TURN(ms) RESP(ms) WIN%\n");
+      print_serial("----- ----- --- -------- --------- -------- -------- -------- ----\n");
+
+      uint64_t total_turn = 0;
+      uint64_t total_resp = 0;
+      int done_cnt = 0;
+
+      for (int i = 0; i < num_jobs; i++) {
+        sched_stat_t *st = sched_stat_get(pids[i]);
+        if (st && st->sched_finish_ms > 0) {
+          uint64_t turn = st->sched_finish_ms - st->sched_arrival_ms;
+          uint64_t resp = (st->sched_start_ms >= st->sched_arrival_ms) ?
+                          (st->sched_start_ms - st->sched_arrival_ms) : 0;
+          total_turn += turn;
+          total_resp += resp;
+          done_cnt++;
+
+          char t_buf[32];
+          k_itoa(st->pid, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "     ", text_color);
+          print_serial(t_buf); print_serial("     ");
+
+          k_itoa(st->sched_length, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "     ", text_color);
+          print_serial(t_buf); print_serial("     ");
+
+          k_itoa(tickets[i], t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "   ", text_color);
+          print_serial(t_buf); print_serial("   ");
+
+          k_itoa((uint32_t)st->sched_arrival_ms, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "    ", text_color);
+          print_serial(t_buf); print_serial("    ");
+
+          k_itoa((uint32_t)st->sched_start_ms, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "    ", text_color);
+          print_serial(t_buf); print_serial("    ");
+
+          k_itoa((uint32_t)st->sched_finish_ms, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "    ", text_color);
+          print_serial(t_buf); print_serial("    ");
+
+          k_itoa((uint32_t)turn, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "     ", text_color);
+          print_serial(t_buf); print_serial("     ");
+
+          k_itoa((uint32_t)resp, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "     ", text_color);
+          print_serial(t_buf); print_serial("     ");
+
+          uint32_t win_pct = total_quanta > 0 ? (st->sched_quanta * 100) / total_quanta : 0;
+          k_itoa((uint32_t)win_pct, t_buf);
+          vga_puts(0, -1, t_buf, text_color); vga_puts(0, -1, "%\n", text_color);
+          print_serial(t_buf); print_serial("%\n");
+        }
+      }
+
+      if (done_cnt > 0) {
+        uint64_t avg_turn = total_turn / done_cnt;
+        uint64_t avg_resp = total_resp / done_cnt;
+        vga_puts(0, -1, "Average Turnaround: ", text_color);
+        k_itoa((uint32_t)avg_turn, buf);
+        vga_puts(0, -1, buf, 0x00FFFF);
+        vga_puts(0, -1, " ms\n", text_color);
+
+        vga_puts(0, -1, "Average Response:   ", text_color);
+        k_itoa((uint32_t)avg_resp, buf);
+        vga_puts(0, -1, buf, 0x00FFFF);
+        vga_puts(0, -1, " ms\n", text_color);
+
+        print_serial("Average Turnaround: ");
+        print_serial(buf);
+        print_serial(" ms\n");
+      }
+
+      sched_set_policy(old_pol);
+      vga_puts(0, -1, "Policy reset.\n", 0x00FF00);
+      print_serial("Policy reset.\n");
     }
   } else if (strcmp(cmd, "cd") == 0) {
     char *path = strtok(NULL, " ");
@@ -292,18 +851,24 @@ void shell_execute(void *win, char *input) {
     }
     char full[128];
     resolve_path(path_arg, full);
-    char *fbuf = (char *)kmalloc(4096);
-    if (fbuf) {
-      memset(fbuf, 0, 4096);
-      int bytes = fs_read(full, (uint8_t *)fbuf);
-      if (bytes > 0) {
-        fbuf[bytes < 4095 ? bytes : 4095] = 0;
-        vga_puts(0, -1, fbuf, 0x00FF00);
+    int fd = vfs_open(full, O_RDONLY);
+    if (fd < 0 && full[0] == '/') {
+      fd = vfs_open(full + 1, O_RDONLY);
+    }
+    if (fd >= 0) {
+      char *fbuf = (char *)kmalloc(4096);
+      if (fbuf) {
+        int bytes = 0;
+        while ((bytes = vfs_read(fd, (uint8_t *)fbuf, 4095)) > 0) {
+          fbuf[bytes] = 0;
+          vga_puts(0, -1, fbuf, 0x00FF00);
+        }
         vga_puts(0, -1, "\n", 0x00FF00);
-      } else {
-        vga_puts(0, -1, "File not found.\n", 0xFF0000);
+        kfree(fbuf);
       }
-      kfree(fbuf);
+      vfs_close(fd);
+    } else {
+      vga_puts(0, -1, "File not found.\n", 0xFF0000);
     }
   } else if (strcmp(cmd, "echo") == 0) {
     // Get full remaining text from original input (strtok is destructive)
@@ -338,15 +903,22 @@ void shell_execute(void *win, char *input) {
       
       if (append) {
         // Append: read existing + append new
-        char *existing = (char *)kmalloc(4096);
+        vfs_stat_t st;
         int elen = 0;
-        if (existing) {
-          elen = fs_read(full, (uint8_t *)existing);
-          if (elen < 0) elen = 0;
+        char *existing = 0;
+        if (vfs_stat(full, &st) >= 0 && st.size > 0) {
+          existing = (char *)kmalloc(st.size + 1);
+          if (existing) {
+            int fd = vfs_open(full, O_RDONLY);
+            if (fd >= 0) {
+              elen = vfs_read(fd, (uint8_t *)existing, st.size);
+              vfs_close(fd);
+            }
+          }
         }
         char *combined = (char *)kmalloc(elen + tl + 2);
         if (combined) {
-          if (elen > 0) memcpy(combined, existing, elen);
+          if (elen > 0 && existing) memcpy(combined, existing, elen);
           memcpy(combined + elen, text, tl);
           combined[elen + tl] = '\n';
           fs_write(full, (uint8_t *)combined, elen + tl + 1);
@@ -526,23 +1098,27 @@ void shell_execute(void *win, char *input) {
     }
     char full[128];
     resolve_path(path_arg, full);
-    char *fbuf = (char *)kmalloc(4096);
-    if (fbuf) {
-      memset(fbuf, 0, 4096);
-      int bytes = fs_read(full, (uint8_t *)fbuf);
-      if (bytes > 0) {
-        fbuf[bytes < 4095 ? bytes : 4095] = 0;
+    int fd = vfs_open(full, O_RDONLY);
+    if (fd < 0 && full[0] == '/') fd = vfs_open(full + 1, O_RDONLY);
+    if (fd >= 0) {
+      char *fbuf = (char *)kmalloc(4096);
+      if (fbuf) {
+        int bytes = 0;
         int lines = 0;
-        for (int i = 0; fbuf[i] && lines < 10; i++) {
-          char ch[2] = {fbuf[i], 0};
-          vga_puts(0, -1, ch, 0x00FF00);
-          if (fbuf[i] == '\n') lines++;
+        while (lines < 10 && (bytes = vfs_read(fd, (uint8_t *)fbuf, 4095)) > 0) {
+          fbuf[bytes] = 0;
+          for (int i = 0; fbuf[i] && lines < 10; i++) {
+            char ch[2] = {fbuf[i], 0};
+            vga_puts(0, -1, ch, 0x00FF00);
+            if (fbuf[i] == '\n') lines++;
+          }
         }
         if (lines == 0) vga_puts(0, -1, "\n", 0x00FF00);
-      } else {
-        vga_puts(0, -1, "File not found.\n", 0xFF0000);
+        kfree(fbuf);
       }
-      kfree(fbuf);
+      vfs_close(fd);
+    } else {
+      vga_puts(0, -1, "File not found.\n", 0xFF0000);
     }
   } else if (strcmp(cmd, "tail") == 0) {
     char *path_arg = strtok(NULL, " ");
@@ -552,32 +1128,38 @@ void shell_execute(void *win, char *input) {
     }
     char full[128];
     resolve_path(path_arg, full);
-    char *fbuf = (char *)kmalloc(4096);
-    if (fbuf) {
-      memset(fbuf, 0, 4096);
-      int bytes = fs_read(full, (uint8_t *)fbuf);
-      if (bytes > 0) {
-        fbuf[bytes < 4095 ? bytes : 4095] = 0;
-        // Count total lines
-        int total_lines = 0;
-        int flen = strlen(fbuf);
-        for (int i = 0; i < flen; i++) {
-          if (fbuf[i] == '\n') total_lines++;
-        }
-        // Print last 10 lines
-        int skip = total_lines > 10 ? total_lines - 10 : 0;
-        int lines = 0;
-        for (int i = 0; fbuf[i]; i++) {
-          if (lines >= skip) {
-            char ch[2] = {fbuf[i], 0};
-            vga_puts(0, -1, ch, 0x00FF00);
+    int fd = vfs_open(full, O_RDONLY);
+    if (fd < 0 && full[0] == '/') fd = vfs_open(full + 1, O_RDONLY);
+    if (fd >= 0) {
+      vfs_stat_t st;
+      uint32_t fsize = 0;
+      if (vfs_fstat(fd, &st) >= 0) fsize = st.size;
+      char *fbuf = (char *)kmalloc(4096);
+      if (fbuf) {
+        uint32_t read_start = (fsize > 4095) ? (fsize - 4095) : 0;
+        vfs_lseek(fd, read_start, SEEK_SET);
+        int bytes = vfs_read(fd, (uint8_t *)fbuf, 4095);
+        if (bytes > 0) {
+          fbuf[bytes] = 0;
+          int total_lines = 0;
+          for (int i = 0; i < bytes; i++) {
+            if (fbuf[i] == '\n') total_lines++;
           }
-          if (fbuf[i] == '\n') lines++;
+          int skip = total_lines > 10 ? total_lines - 10 : 0;
+          int lines = 0;
+          for (int i = 0; i < bytes; i++) {
+            if (lines >= skip) {
+              char ch[2] = {fbuf[i], 0};
+              vga_puts(0, -1, ch, 0x00FF00);
+            }
+            if (fbuf[i] == '\n') lines++;
+          }
         }
-      } else {
-        vga_puts(0, -1, "File not found.\n", 0xFF0000);
+        kfree(fbuf);
       }
-      kfree(fbuf);
+      vfs_close(fd);
+    } else {
+      vga_puts(0, -1, "File not found.\n", 0xFF0000);
     }
   } else if (strcmp(cmd, "wc") == 0) {
     char *path_arg = strtok(NULL, " ");
@@ -587,21 +1169,24 @@ void shell_execute(void *win, char *input) {
     }
     char full[128];
     resolve_path(path_arg, full);
-    char *fbuf = (char *)kmalloc(4096);
-    if (fbuf) {
-      memset(fbuf, 0, 4096);
-      int bytes = fs_read(full, (uint8_t *)fbuf);
-      if (bytes > 0) {
-        fbuf[bytes < 4095 ? bytes : 4095] = 0;
-        int lines = 0, words = 0, b_count = strlen(fbuf);
+    int fd = vfs_open(full, O_RDONLY);
+    if (fd < 0 && full[0] == '/') fd = vfs_open(full + 1, O_RDONLY);
+    if (fd >= 0) {
+      char *fbuf = (char *)kmalloc(4096);
+      if (fbuf) {
+        int bytes = 0;
+        int lines = 0, words = 0, total_bytes = 0;
         int in_word = 0;
-        for (int i = 0; fbuf[i]; i++) {
-          if (fbuf[i] == '\n') lines++;
-          if (fbuf[i] == ' ' || fbuf[i] == '\n' || fbuf[i] == '\t') {
-            in_word = 0;
-          } else if (!in_word) {
-            in_word = 1;
-            words++;
+        while ((bytes = vfs_read(fd, (uint8_t *)fbuf, 4096)) > 0) {
+          total_bytes += bytes;
+          for (int i = 0; i < bytes; i++) {
+            if (fbuf[i] == '\n') lines++;
+            if (fbuf[i] == ' ' || fbuf[i] == '\n' || fbuf[i] == '\t') {
+              in_word = 0;
+            } else if (!in_word) {
+              in_word = 1;
+              words++;
+            }
           }
         }
         char buf[16];
@@ -610,14 +1195,15 @@ void shell_execute(void *win, char *input) {
         vga_puts(0, -1, " ", 0x00FF00);
         k_itoa(words, buf); vga_puts(0, -1, buf, 0x00FF00);
         vga_puts(0, -1, " ", 0x00FF00);
-        k_itoa(b_count, buf); vga_puts(0, -1, buf, 0x00FF00);
+        k_itoa(total_bytes, buf); vga_puts(0, -1, buf, 0x00FF00);
         vga_puts(0, -1, " ", 0x00FF00);
         vga_puts(0, -1, path_arg, 0x00FF00);
         vga_puts(0, -1, "\n", 0x00FF00);
-      } else {
-        vga_puts(0, -1, "File not found.\n", 0xFF0000);
+        kfree(fbuf);
       }
-      kfree(fbuf);
+      vfs_close(fd);
+    } else {
+      vga_puts(0, -1, "File not found.\n", 0xFF0000);
     }
   } else if (strcmp(cmd, "df") == 0) {
     char buf[16];
@@ -743,10 +1329,216 @@ void shell_execute(void *win, char *input) {
         vga_puts(0, -1, "\n", 0xFFFFFF);
       }
     }
+  } else if (strcmp(cmd, "phone") == 0) {
+    char *sub = strtok(NULL, " ");
+    if (!sub || strcmp(sub, "status") == 0) {
+      // phone status
+      if (mtp_is_connected()) {
+        vga_puts(0, -1, "Phone: CONNECTED (USB MTP)\n", 0x00FF00);
+        uint32_t sid = 0;
+        char desc[128] = {0};
+        if (mtp_get_storage_id(&sid, desc, sizeof(desc)) == 0) {
+          vga_puts(0, -1, "Storage: ", 0xFFFFFF);
+          vga_puts(0, -1, desc, 0x00FFFF);
+          vga_puts(0, -1, "\n", 0xFFFFFF);
+          char b[16];
+          k_itoa_hex(sid, b);
+          vga_puts(0, -1, "Storage ID: 0x", 0xFFFFFF);
+          vga_puts(0, -1, b, 0xFFFFFF);
+          vga_puts(0, -1, "\n", 0xFFFFFF);
+        }
+      } else {
+        vga_puts(0, -1, "Phone: NOT CONNECTED\n", 0xFF6600);
+        vga_puts(0, -1, "Connect phone via USB and select 'File Transfer / MTP' mode\n", 0xAAAAAA);
+      }
+    } else if (strcmp(sub, "ls") == 0) {
+      // phone ls [folder_id]
+      char *id_str = strtok(NULL, " ");
+      uint32_t parent = 0;
+      if (id_str) parent = (uint32_t)atoi(id_str);
+      if (!mtp_is_connected()) {
+        vga_puts(0, -1, "Error: No phone connected.\n", 0xFF0000);
+      } else {
+        vga_puts(0, -1, "Reading phone files...\n", 0xAAAAAA);
+        mtp_object_entry_t entries[32];
+        int n = mtp_list_directory(parent, entries, 32);
+        if (n == -1) {
+          vga_puts(0, -1, "Error: MTP session not open.\n", 0xFF0000);
+          vga_puts(0, -1, "Please unlock your phone screen and tap 'Allow access to phone data'.\n", 0xAAAAAA);
+        } else if (n == -2) {
+          vga_puts(0, -1, "Error: Could not access phone storage.\n", 0xFF0000);
+        } else if (n < 0) {
+          vga_puts(0, -1, "Error: Phone returned no files or rejected directory listing.\n", 0xFF0000);
+        } else if (n == 0) {
+          vga_puts(0, -1, "(empty directory)\n", 0xAAAAAA);
+        } else {
+          for (int i = 0; i < n; i++) {
+            char b[16];
+            if (entries[i].is_dir) {
+              vga_puts(0, -1, "[DIR]  ", 0x00FFFF);
+            } else {
+              vga_puts(0, -1, "[FILE] ", 0xFFFF00);
+            }
+            vga_puts(0, -1, "ID: ", 0xAAAAAA);
+            k_itoa((int)entries[i].handle, b);
+            vga_puts(0, -1, b, 0xFFFFFF);
+            vga_puts(0, -1, "  ", 0xFFFFFF);
+            vga_puts(0, -1, entries[i].name, 0x00FF00);
+            if (!entries[i].is_dir) {
+              vga_puts(0, -1, "  (", 0xAAAAAA);
+              if (entries[i].size_bytes >= 1048576) {
+                k_itoa((int)(entries[i].size_bytes / 1048576), b);
+                vga_puts(0, -1, b, 0xAAAAAA);
+                vga_puts(0, -1, " MB", 0xAAAAAA);
+              } else if (entries[i].size_bytes >= 1024) {
+                k_itoa((int)(entries[i].size_bytes / 1024), b);
+                vga_puts(0, -1, b, 0xAAAAAA);
+                vga_puts(0, -1, " KB", 0xAAAAAA);
+              } else {
+                k_itoa((int)entries[i].size_bytes, b);
+                vga_puts(0, -1, b, 0xAAAAAA);
+                vga_puts(0, -1, " B", 0xAAAAAA);
+              }
+              vga_puts(0, -1, ")", 0xAAAAAA);
+            }
+            vga_puts(0, -1, "\n", 0xFFFFFF);
+          }
+          char b[16];
+          k_itoa(n, b);
+          vga_puts(0, -1, b, 0x00FF00);
+          vga_puts(0, -1, " items listed.\n", 0x00FF00);
+        }
+      }
+    } else if (strcmp(sub, "pull") == 0) {
+      // phone pull <object_id> [output_file]
+      char *id_str = strtok(NULL, " ");
+      char *outfile = strtok(NULL, " ");
+      if (!id_str) {
+        vga_puts(0, -1, "Usage: phone pull <object_id> [output_file]\n", 0xFFFFFF);
+      } else if (!mtp_is_connected()) {
+        vga_puts(0, -1, "Error: No phone connected.\n", 0xFF0000);
+      } else {
+        uint32_t handle = (uint32_t)atoi(id_str);
+        vga_puts(0, -1, "Downloading from phone...\n", 0x00FFFF);
+        int bytes = mtp_pull_file(handle, outfile);
+        if (bytes >= 0) {
+          char b[16];
+          k_itoa(bytes, b);
+          vga_puts(0, -1, "OK! Downloaded ", 0x00FF00);
+          vga_puts(0, -1, b, 0x00FF00);
+          vga_puts(0, -1, " bytes.\n", 0x00FF00);
+        } else {
+          vga_puts(0, -1, "Error: Download failed.\n", 0xFF0000);
+        }
+      }
+    } else if (strcmp(sub, "push") == 0) {
+      // phone push <local_file> [target_folder_id]
+      char *filepath = strtok(NULL, " ");
+      char *folder_str = strtok(NULL, " ");
+      if (!filepath) {
+        vga_puts(0, -1, "Usage: phone push <local_file> [folder_id]\n", 0xFFFFFF);
+      } else if (!mtp_is_connected()) {
+        vga_puts(0, -1, "Error: No phone connected.\n", 0xFF0000);
+      } else {
+        uint32_t folder = 0;
+        if (folder_str) folder = (uint32_t)atoi(folder_str);
+        vga_puts(0, -1, "Uploading to phone...\n", 0x00FFFF);
+        int bytes = mtp_push_file(filepath, folder, NULL);
+        if (bytes >= 0) {
+          char b[16];
+          k_itoa(bytes, b);
+          vga_puts(0, -1, "OK! Uploaded ", 0x00FF00);
+          vga_puts(0, -1, b, 0x00FF00);
+          vga_puts(0, -1, " bytes.\n", 0x00FF00);
+        } else {
+          vga_puts(0, -1, "Error: Upload failed.\n", 0xFF0000);
+        }
+      }
+    } else if (strcmp(sub, "close") == 0) {
+      mtp_close_session();
+      vga_puts(0, -1, "MTP session closed.\n", 0x00FF00);
+    } else {
+      vga_puts(0, -1, "Usage: phone [status|ls|pull|push|close]\n", 0xFFFFFF);
+    }
   } else {
-    vga_puts(0, -1, "Unknown command: ", 0xFF0000);
-    vga_puts(0, -1, cmd, 0xFF0000);
-    vga_puts(0, -1, "\n", 0xFF0000);
+    // Fallback: try to execute it as a program
+    // Search order: 1) CWD-relative, 2) /programs/, 3) root /
+    char full[128];
+    int found = 0;
+
+    // 1) Try CWD-relative path
+    resolve_path(cmd, full);
+    vfs_stat_t st;
+    if (vfs_stat(full, &st) == 0 && (st.st_mode & (VFS_FILE | 0x8000))) {
+      found = 1;
+    } else {
+      strcat(full, ".exe");
+      if (vfs_stat(full, &st) == 0 && (st.st_mode & (VFS_FILE | 0x8000))) found = 1;
+    }
+
+    // 2) Try /programs/<cmd>
+    if (!found) {
+      strcpy(full, "/programs/");
+      strcat(full, cmd);
+      if (vfs_stat(full, &st) == 0 && (st.st_mode & (VFS_FILE | 0x8000))) {
+        found = 1;
+      } else {
+        strcat(full, ".exe");
+        if (vfs_stat(full, &st) == 0 && (st.st_mode & (VFS_FILE | 0x8000))) found = 1;
+      }
+    }
+
+    // 3) Try root /<cmd>
+    if (!found) {
+      full[0] = '/';
+      strcpy(full + 1, cmd);
+      if (vfs_stat(full, &st) == 0 && (st.st_mode & (VFS_FILE | 0x8000))) {
+        found = 1;
+      } else {
+        strcat(full, ".exe");
+        if (vfs_stat(full, &st) == 0 && (st.st_mode & (VFS_FILE | 0x8000))) found = 1;
+      }
+    }
+
+    if (found) {
+      char *argv[32];
+      argv[0] = cmd;
+      int argc = 1;
+      char *arg;
+      int is_bg = 0;
+      while ((arg = strtok(NULL, " ")) != NULL && argc < 31) {
+        if (strcmp(arg, "&") == 0) {
+          is_bg = 1;
+          break;
+        }
+        argv[argc++] = arg;
+      }
+      argv[argc] = NULL;
+
+      int pid = spawn_user_program(full, argv, 0);
+      if (pid > 0) {
+        if (!is_bg && current_shell_window == 0) {
+          int status = 0;
+          task_waitpid(pid, &status, 0);
+        } else {
+          char b[16];
+          k_itoa(pid, b);
+          if (current_shell_window) {
+            terminal_print((window_t *)current_shell_window, "[Process started in background]\n");
+          } else {
+            vga_puts(0, -1, "[PID] ", 0x00FF00);
+            vga_puts(0, -1, b, 0x00FF00);
+            vga_puts(0, -1, "\n", 0x00FF00);
+          }
+        }
+      } else {
+        vga_puts(0, -1, "Error: Failed to load executable.\n", 0xFF0000);
+      }
+    } else {
+      vga_puts(0, -1, "Unknown command: ", 0xFF0000);
+      vga_puts(0, -1, cmd, 0xFF0000);
+      vga_puts(0, -1, "\n", 0xFF0000);
+    }
   }
 }
 

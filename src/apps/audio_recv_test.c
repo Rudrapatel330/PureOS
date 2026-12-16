@@ -4,7 +4,7 @@
 #include "../kernel/string.h"
 #include "../kernel/theme.h"
 #include "../net/net.h"
-#include "../drivers/ac97.h"
+#include "../drivers/sound/audio.h"
 
 extern void print_serial(const char *str);
 extern void k_itoa(int n, char *s);
@@ -138,7 +138,7 @@ static void audio_test_process_packet(window_t *win, const char *buf) {
                     print_serial(dbg);
                     
                     // Force AC97 start if it's dead
-                    ac97_stream_pcm((uint8_t*)s->rx_stereo_buf, mono_samples * 4, 48000, 16, 2);
+                    audio_stream_pcm((uint8_t*)s->rx_stereo_buf, mono_samples * 4, 48000, 16, 2);
                     
                     if (s->packets_rx % 50 == 0 && mono_samples > 4) {
                         print_serial("AUDIO TEST: [DEBUG PCM] ");
@@ -189,7 +189,7 @@ void audio_test_update(void *w) {
                 test_buf[i * 2] = v;
                 test_buf[i * 2 + 1] = v;
             }
-            ac97_stream_pcm((uint8_t*)test_buf, sizeof(test_buf), 48000, 16, 2);
+            audio_stream_pcm((uint8_t*)test_buf, sizeof(test_buf), 48000, 16, 2);
             print_serial("AUDIO TEST: Local Self-Test Played (Stack Fixed)\n");
             self_test_done = 1;
         }
@@ -236,7 +236,7 @@ void audio_test_update(void *w) {
                     }
                 } else if (n < 0) {
                     s->connected = 0;
-                    ac97_stop_playback();
+                    audio_stop_playback();
                     win->needs_redraw = 1;
                     print_serial("AUDIO TEST: Connection lost.\n");
                     break;
@@ -258,7 +258,7 @@ void audio_test_on_close(void *w) {
     window_t *win = (window_t *)w;
     audio_test_state_t *s = (audio_test_state_t*)win->user_data;
     
-    ac97_stop_playback();
+    audio_stop_playback();
     if (s->connected) {
         tcp_close(&s->conn);
     }
@@ -275,6 +275,7 @@ window_t *audio_test_win = 0;
 void audio_recv_test_init(void) {
     window_t *win = winmgr_create_window(-1, -1, 400, 200, "Audio RX Test");
     if (!win) return;
+    winmgr_set_window_size_limits(win, 360, 180, 0, 0);
 
     audio_test_state_t *s = (audio_test_state_t *)kmalloc(sizeof(audio_test_state_t));
     memset(s, 0, sizeof(audio_test_state_t));

@@ -6,6 +6,8 @@
 #include "../kernel/string.h"
 #include "../kernel/theme.h"
 #include "../kernel/window.h"
+#include "../kernel/task.h"
+#include "../kernel/spinlock.h"
 
 #define MAX_PHOTOS 128
 #define THUMB_SIZE 180
@@ -22,6 +24,7 @@ typedef struct {
   char filenames[MAX_PHOTOS][32];
   int file_sizes[MAX_PHOTOS];
   thumb_t thumbs[MAX_PHOTOS];
+  char current_dir[128];
   int count;
   int selected_idx; // -1 for gallery, 0+ for viewer
 
@@ -41,17 +44,59 @@ typedef struct {
   int is_dragging;
   int last_mx;
   int last_my;
+
+  // Background thumbnail loading state (shared with loader task)
+  spinlock_irq_t thumb_lock;
+  int thumb_loading[MAX_PHOTOS];
+  int gen;      // Generation stamp, so stale loader requests are ignored
+  int closing;  // Set while the app is being torn down
 } photos_app_t;
 
 extern void print_serial(const char *);
 extern void k_itoa(int, char *);
 
-static void photos_load_image(photos_app_t *app, const char *filename, int expected_size) {
-  if (app->img_data) {
-    stbi_image_free(app->img_data);
-    app->img_data = 0;
-  }
+// Message types for the background image loader task
+#define PHOTOS_MSG_THUMB (MSG_USER + 1) // d1=idx, d2=gen
+#define PHOTOS_MSG_LOAD  (MSG_USER + 2) // d1=size, d2=idx, d3=gen, ptr=filename copy
 
+// Shared state between the desktop (UI) task and the loader task
+static window_t *g_photos_win;
+static photos_app_t *g_photos_app;
+static volatile int g_photos_busy; // 1 while the loader is decoding
+static int g_photos_gen;
+static int g_photos_loader_pid;
+
+// Old full-image buffers are never freed by the loader (it may be preempted
+// while the UI task is blitting them). Instead they are stashed here and
+// freed by the UI task at the start of the next draw, when they are no
+// longer in use.
+static uint32_t *g_photos_deferred[8];
+static int g_photos_deferred_n;
+
+static void photos_drain_deferred(photos_app_t *app) {
+  spinlock_irq_acquire(&app->thumb_lock);
+  for (int i = 0; i < g_photos_deferred_n; i++) {
+    if (g_photos_deferred[i]) stbi_image_free(g_photos_deferred[i]);
+  }
+  g_photos_deferred_n = 0;
+  spinlock_irq_release(&app->thumb_lock);
+}
+
+static void photos_discard_image(photos_app_t *app) {
+  spinlock_irq_acquire(&app->thumb_lock);
+  uint32_t *old = app->img_data;
+  app->img_data = 0;
+  if (old) {
+    if (g_photos_deferred_n < 8) {
+      g_photos_deferred[g_photos_deferred_n++] = old;
+    } else {
+      stbi_image_free(old);
+    }
+  }
+  spinlock_irq_release(&app->thumb_lock);
+}
+
+static void photos_load_image(photos_app_t *app, const char *filename, int expected_size) {
   print_serial("PHOTOS: Loading ");
   print_serial(filename);
   print_serial("\n");
@@ -91,7 +136,17 @@ static void photos_load_image(photos_app_t *app, const char *filename, int expec
     return;
   }
 
-  int size = fs_read(filename, raw_data);
+  int size = 0;
+  extern int vfs_open(const char *path, int flags);
+  extern int vfs_read(int fd, uint8_t *buf, uint32_t size);
+  extern void vfs_close(int fd);
+
+  int fd = vfs_open(filename, 0); // O_RDONLY
+  if (fd >= 0) {
+    size = vfs_read(fd, raw_data, expected_size);
+    vfs_close(fd);
+  }
+
   if (size <= 0) {
     kfree(raw_data);
     strcpy(app->status, "Read failed.");
@@ -129,12 +184,25 @@ static void photos_load_image(photos_app_t *app, const char *filename, int expec
     p32[i] = (a << 24) | (r << 16) | (g << 8) | b;
   }
 
+  // Publish the new image. The old buffer (if any) is stashed for the UI
+  // task to free at the start of its next draw, so we never free a buffer
+  // the UI task might be blitting right now.
+  spinlock_irq_acquire(&app->thumb_lock);
+  uint32_t *old = app->img_data;
+  if (old) {
+    if (g_photos_deferred_n < 8) {
+      g_photos_deferred[g_photos_deferred_n++] = old;
+    } else {
+      stbi_image_free(old);
+    }
+  }
   app->img_data = (uint32_t *)pixels;
   app->img_w = w;
   app->img_h = h;
   app->zoom = 1.0f;
   app->pan_x = 0;
   app->pan_y = 0;
+  spinlock_irq_release(&app->thumb_lock);
 
   strcpy(app->status, filename);
 }
@@ -142,9 +210,29 @@ static void photos_load_image(photos_app_t *app, const char *filename, int expec
 static void photos_create_thumbnail(photos_app_t *app, int idx) {
   if (app->thumbs[idx].data) return;
 
-  uint8_t *raw_data = (uint8_t *)kmalloc(app->file_sizes[idx] + 16);
-  if (!raw_data) return;
-  int size = fs_read(app->filenames[idx], raw_data);
+  char full_path[128];
+  if (app->current_dir[0]) {
+      strcpy(full_path, app->current_dir);
+      if (full_path[strlen(full_path) - 1] != '/') strcat(full_path, "/");
+      strcat(full_path, app->filenames[idx]);
+  } else {
+      strcpy(full_path, app->filenames[idx]);
+  }
+
+  extern int vfs_open(const char *, int);
+  extern int vfs_read(int, uint8_t *, uint32_t);
+  extern void vfs_close(int);
+
+  int fd = vfs_open(full_path, 0);
+  if (fd < 0) return;
+
+  uint32_t expected_size = app->file_sizes[idx];
+  if (expected_size == 0) expected_size = 500000; // arbitrary max for thumb
+  uint8_t *raw_data = (uint8_t *)kmalloc(expected_size + 16);
+  if (!raw_data) { vfs_close(fd); return; }
+
+  int size = vfs_read(fd, raw_data, expected_size);
+  vfs_close(fd);
   if (size <= 0) { kfree(raw_data); return; }
 
   int w, h, n;
@@ -217,11 +305,114 @@ static void photos_create_thumbnail(photos_app_t *app, int idx) {
   stbi_image_free(pixels);
 }
 
+// ============ Background image loader ============
+
+static void photos_loader_thread(void);
+
+// Request a thumbnail decode from the loader task. Returns 0 on success.
+static int photos_request_thumb(photos_app_t *app, int idx) {
+  if (!app || idx < 0 || idx >= MAX_PHOTOS) return -1;
+  msg_t m;
+  m.type = PHOTOS_MSG_THUMB;
+  m.d1 = idx;
+  m.d2 = app->gen;
+  m.d3 = 0;
+  m.d4 = 0;
+  m.ptr = 0;
+  return msg_send_to_name("PhotosLoader", &m);
+}
+
+// Request a full image load from the loader task. The filename is copied so
+// the request stays valid even if the app state changes. Returns 0 on success.
+static int photos_request_full(photos_app_t *app, const char *filename,
+                               int expected_size, int idx) {
+  if (!app || !filename || !filename[0]) return -1;
+
+  char *fname = (char *)kmalloc(160);
+  if (!fname) return -1;
+  strncpy(fname, filename, 159);
+  fname[159] = 0;
+
+  msg_t m;
+  m.type = PHOTOS_MSG_LOAD;
+  m.d1 = expected_size;
+  m.d2 = idx;
+  m.d3 = app->gen;
+  m.d4 = 0;
+  m.ptr = fname;
+  if (msg_send_to_name("PhotosLoader", &m) != 0) {
+    kfree(fname);
+    return -1;
+  }
+  return 0;
+}
+
+// Run in its own task so slow image decoding never blocks the UI.
+static void photos_loader_thread(void) {
+  task_t *self = get_current_task();
+  if (self) {
+    self->state = TASK_STOPPED;
+  }
+  __asm__ volatile("int $49");
+
+  msg_t msg;
+  while (1) {
+    if (msg_receive(&msg)) {
+      if (msg.type == MSG_QUIT) {
+        break;
+      } else if (msg.type == PHOTOS_MSG_THUMB) {
+        g_photos_busy = 1; // guard the whole block so on_close waits for us
+        int idx = msg.d1;
+        int gen = msg.d2;
+        photos_app_t *app = g_photos_app;
+        if (app && !app->closing && gen == app->gen && idx >= 0 &&
+            idx < MAX_PHOTOS && !app->thumbs[idx].data &&
+            app->selected_idx == -1) {
+          photos_create_thumbnail(app, idx);
+
+          spinlock_irq_acquire(&app->thumb_lock);
+          app->thumb_loading[idx] = 0;
+          spinlock_irq_release(&app->thumb_lock);
+
+          window_t *win = g_photos_win;
+          if (win && win->id) win->needs_redraw = 1;
+        } else if (app && !app->closing && idx >= 0 && idx < MAX_PHOTOS) {
+          spinlock_irq_acquire(&app->thumb_lock);
+          app->thumb_loading[idx] = 0;
+          spinlock_irq_release(&app->thumb_lock);
+        }
+        g_photos_busy = 0;
+      } else if (msg.type == PHOTOS_MSG_LOAD) {
+        g_photos_busy = 1; // guard the whole block so on_close waits for us
+        int idx = msg.d2;
+        int gen = msg.d3;
+        char *fname = (char *)msg.ptr;
+        photos_app_t *app = g_photos_app;
+        if (app && !app->closing && gen == app->gen && fname &&
+            idx == app->selected_idx) {
+          photos_load_image(app, fname, msg.d1);
+
+          window_t *win = g_photos_win;
+          if (win && win->id) win->needs_redraw = 1;
+        }
+        if (fname) kfree(fname);
+        g_photos_busy = 0;
+      }
+    } else {
+      task_t *cur = get_current_task();
+      if (cur) cur->state = TASK_STOPPED;
+      __asm__ volatile("int $49");
+    }
+  }
+  exit(0);
+}
+
 static void photos_refresh_list(photos_app_t *app) {
   FileInfo *files = (FileInfo *)kmalloc(sizeof(FileInfo) * MAX_PHOTOS);
   if (!files) return;
 
-  int count = fs_list_files("/", files, MAX_PHOTOS);
+  const char *scan_dir = app->current_dir[0] ? app->current_dir : "/";
+  int count = fs_list_files(scan_dir, files, MAX_PHOTOS);
 
   app->count = 0;
   for (int i = 0; i < count; i++) {
@@ -275,12 +466,24 @@ static void photos_draw_gallery(window_t *win, photos_app_t *app) {
     int x = start_x + col * cell_w;
     int y = start_y + row * cell_h;
 
-    // Viewport check
-    if (y + cell_h < 0 || y > h) continue;
+    // Viewport check: skip cells completely scrolled above TITLE_H or below window
+    if (y + cell_h <= TITLE_H || y > h) continue;
 
-    // Load thumbnail if needed (Lazy Loading)
+    // Load thumbnail in the background (never block the UI on big images)
     if (!app->thumbs[i].data) {
-      photos_create_thumbnail(app, i);
+      spinlock_irq_acquire(&app->thumb_lock);
+      int pending = app->thumb_loading[i];
+      if (!pending) app->thumb_loading[i] = 1;
+      spinlock_irq_release(&app->thumb_lock);
+
+      if (!pending) {
+        if (photos_request_thumb(app, i) != 0) {
+          // Send failed (queue full / loader busy): retry next frame
+          spinlock_irq_acquire(&app->thumb_lock);
+          app->thumb_loading[i] = 0;
+          spinlock_irq_release(&app->thumb_lock);
+        }
+      }
     }
 
     if (app->thumbs[i].data) {
@@ -299,13 +502,15 @@ static void photos_draw_gallery(window_t *win, photos_app_t *app) {
     }
 
     // Filename
-    char name_buf[16];
-    strncpy(name_buf, app->filenames[i], 12);
-    name_buf[12] = 0;
-    if (strlen(app->filenames[i]) > 12) strcat(name_buf, "..");
-    
-    int tw = strlen(name_buf) * 8;
-    winmgr_draw_text(win, x + (THUMB_SIZE - tw) / 2, y + THUMB_SIZE + 5, name_buf, theme->fg);
+    if (y + THUMB_SIZE + 5 >= TITLE_H) {
+      char name_buf[16];
+      strncpy(name_buf, app->filenames[i], 12);
+      name_buf[12] = 0;
+      if (strlen(app->filenames[i]) > 12) strcat(name_buf, "..");
+      
+      int tw = strlen(name_buf) * 8;
+      winmgr_draw_text(win, x + (THUMB_SIZE - tw) / 2, y + THUMB_SIZE + 5, name_buf, theme->fg);
+    }
   }
 
   // Update max scroll
@@ -390,15 +595,29 @@ static inline uint32_t sample_pixel(uint32_t *data, int w, int h, int fx, int fy
 
 static void photos_draw_viewer(window_t *win, photos_app_t *app) {
   const theme_t *theme = theme_get();
-  if (!app->img_data) {
+
+  // Snapshot the image fields under the lock so we never blit a torn
+  // (pointer/dimensions) frame while the loader publishes a new image.
+  uint32_t *img;
+  int dw, dh;
+  float zoom;
+  int pan_x, pan_y;
+  spinlock_irq_acquire(&app->thumb_lock);
+  img = app->img_data;
+  dw = app->img_w;
+  dh = app->img_h;
+  zoom = app->zoom;
+  pan_x = app->pan_x;
+  pan_y = app->pan_y;
+  spinlock_irq_release(&app->thumb_lock);
+
+  if (!img) {
     winmgr_draw_text(win, 20, 20, "Loading...", theme->fg);
     return;
   }
 
   int vw = win->width;
   int vh = win->height - TITLE_H;
-  int dw = app->img_w;
-  int dh = app->img_h;
 
   int tw = dw;
   int th = dh;
@@ -411,11 +630,11 @@ static void photos_draw_viewer(window_t *win, photos_app_t *app) {
     th = (int)(dh * scale);
   }
 
-  tw = (int)(tw * app->zoom);
-  th = (int)(th * app->zoom);
+  tw = (int)(tw * zoom);
+  th = (int)(th * zoom);
 
-  int dx = (vw - tw) / 2 + app->pan_x;
-  int dy = TITLE_H + (vh - th) / 2 + app->pan_y;
+  int dx = (vw - tw) / 2 + pan_x;
+  int dy = TITLE_H + (vh - th) / 2 + pan_y;
 
   // Background for viewer (darker)
   winmgr_fill_rect(win, 0, TITLE_H, vw, vh, 0xFF000000);
@@ -430,17 +649,17 @@ static void photos_draw_viewer(window_t *win, photos_app_t *app) {
   if (dx < 0) start_x = -dx;
   if (dx + end_x > win->width) end_x = win->width - dx;
 
-  int dx_step = (int)(((long long)dw << 16) / tw);
-  int dy_step = (int)(((long long)dh << 16) / th);
+  extern void vmsvga_scaled_blit_clip(const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                                      uint32_t *dst, uint32_t surface_w,
+                                      uint32_t dst_x, uint32_t dst_y,
+                                      uint32_t dst_w, uint32_t dst_h,
+                                      uint32_t clip_x, uint32_t clip_y,
+                                      uint32_t clip_w, uint32_t clip_h);
 
-  int fy = start_y * dy_step;
-  for (int y = start_y; y < end_y; y++) {
-    int fx = start_x * dx_step;
-    for (int x = start_x; x < end_x; x++) {
-      winmgr_put_pixel(win, dx + x, dy + y, sample_pixel(app->img_data, dw, dh, fx, fy, dx_step, dy_step));
-      fx += dx_step;
-    }
-    fy += dy_step;
+  if (end_x > start_x && end_y > start_y) {
+      vmsvga_scaled_blit_clip(img, dw, dh, win->surface, win->surface_w,
+                              dx + start_x, dy + start_y, tw, th,
+                              start_x, start_y, end_x - start_x, end_y - start_y);
   }
 
   // Back button (top left of content area)
@@ -452,7 +671,7 @@ static void photos_draw_viewer(window_t *win, photos_app_t *app) {
 
   // Overlay file info
   char info[64];
-  snprintf(info, sizeof(info), "%s (%dx%d) - %.1fx", app->filenames[app->selected_idx], app->img_w, app->img_h, app->zoom);
+  snprintf(info, sizeof(info), "%s (%dx%d) - %.1fx", app->filenames[app->selected_idx], dw, dh, zoom);
   int iw = winmgr_measure_text(info);
   winmgr_draw_text(win, (win->width - iw) / 2, win->height - 25, info, 0xFFFFFFFF);
 }
@@ -463,6 +682,9 @@ static void photos_draw(void *w) {
   photos_app_t *app = (photos_app_t *)win->user_data;
   if (!app) return;
   const theme_t *theme = theme_get();
+
+  // Free old full-image buffers here, in the UI task, where it is safe
+  photos_drain_deferred(app);
 
   winmgr_fill_rect(win, 0, TITLE_H, win->width, win->height - TITLE_H, theme->bg);
 
@@ -494,9 +716,19 @@ static void photos_on_mouse(void *w, int mx, int my, int buttons) {
         int x = start_x + col * cell_w;
         int y = start_y + row * cell_h;
 
-        if (mx >= x && mx < x + THUMB_SIZE && my >= y && my < y + THUMB_SIZE) {
+        if (my >= TITLE_H && mx >= x && mx < x + THUMB_SIZE && my >= y && my < y + THUMB_SIZE) {
           app->selected_idx = i;
-          photos_load_image(app, app->filenames[i], app->file_sizes[i]);
+          
+          char full_path[128];
+          if (app->current_dir[0]) {
+              strcpy(full_path, app->current_dir);
+              if (full_path[strlen(full_path) - 1] != '/') strcat(full_path, "/");
+              strcat(full_path, app->filenames[i]);
+          } else {
+              strcpy(full_path, app->filenames[i]);
+          }
+          
+          photos_request_full(app, full_path, app->file_sizes[i], i);
           win->needs_redraw = 1;
           break;
         }
@@ -505,10 +737,7 @@ static void photos_on_mouse(void *w, int mx, int my, int buttons) {
       // Back button click (10, TITLE_H + 10, 80, 30)
       if (mx >= 10 && mx <= 90 && my >= TITLE_H + 10 && my <= TITLE_H + 40) {
         app->selected_idx = -1;
-        if (app->img_data) {
-          stbi_image_free(app->img_data);
-          app->img_data = 0;
-        }
+        photos_discard_image(app);
         win->needs_redraw = 1;
       } else {
         app->is_dragging = 1;
@@ -563,21 +792,40 @@ static void photos_on_key(void *w, int key, char ascii) {
     if (ascii == 'n' || ascii == 'N' || key == 0x4D) { // 0x4D might be right arrow depending on keymap
       if (app->selected_idx < app->count - 1) {
         app->selected_idx++;
-        photos_load_image(app, app->filenames[app->selected_idx], app->file_sizes[app->selected_idx]);
+        
+        char full_path[128];
+        if (app->current_dir[0]) {
+            strcpy(full_path, app->current_dir);
+            if (full_path[strlen(full_path) - 1] != '/') strcat(full_path, "/");
+            strcat(full_path, app->filenames[app->selected_idx]);
+        } else {
+            strcpy(full_path, app->filenames[app->selected_idx]);
+        }
+        
+        photos_request_full(app, full_path,
+                            app->file_sizes[app->selected_idx], app->selected_idx);
         win->needs_redraw = 1;
       }
     } else if (ascii == 'p' || ascii == 'P' || key == 0x4B) { // 0x4B might be left arrow
       if (app->selected_idx > 0) {
         app->selected_idx--;
-        photos_load_image(app, app->filenames[app->selected_idx], app->file_sizes[app->selected_idx]);
+        
+        char full_path[128];
+        if (app->current_dir[0]) {
+            strcpy(full_path, app->current_dir);
+            if (full_path[strlen(full_path) - 1] != '/') strcat(full_path, "/");
+            strcat(full_path, app->filenames[app->selected_idx]);
+        } else {
+            strcpy(full_path, app->filenames[app->selected_idx]);
+        }
+        
+        photos_request_full(app, full_path,
+                            app->file_sizes[app->selected_idx], app->selected_idx);
         win->needs_redraw = 1;
       }
     } else if (key == 0x01) { // ESC maybe? Let's just use 'q' or Backspace
        app->selected_idx = -1;
-       if (app->img_data) {
-         stbi_image_free(app->img_data);
-         app->img_data = 0;
-       }
+       photos_discard_image(app);
        win->needs_redraw = 1;
     }
   }
@@ -587,7 +835,19 @@ static void photos_on_close(void *w) {
   window_t *win = (window_t *)w;
   photos_app_t *app = (photos_app_t *)win->user_data;
   if (app) {
+    // Stop accepting new work and let the loader finish anything in flight
+    app->closing = 1;
+    g_photos_app = 0;
+    g_photos_win = 0;
+
+    int spins = 0;
+    while (g_photos_busy && spins < 200000) {
+      spins++;
+      __asm__ volatile("int $49"); // yield so the loader can finish
+    }
+
     if (app->img_data) stbi_image_free(app->img_data);
+    photos_drain_deferred(app);
     for (int i = 0; i < MAX_PHOTOS; i++) {
       if (app->thumbs[i].data) kfree(app->thumbs[i].data);
     }
@@ -606,10 +866,19 @@ void photos_open(const char *path) {
   } else {
     win = winmgr_create_window(-1, -1, 800, 600, "Photos");
     if (!win) return;
+    winmgr_set_window_size_limits(win, 540, 380, 0, 0);
 
     app = (photos_app_t *)kmalloc(sizeof(photos_app_t));
     memset(app, 0, sizeof(photos_app_t));
     app->selected_idx = -1;
+    app->gen = ++g_photos_gen;
+    spinlock_irq_init(&app->thumb_lock);
+
+    // Start the background image loader task (only once)
+    if (!get_task_by_name("PhotosLoader")) {
+      task_t *t = create_task(photos_loader_thread, "PhotosLoader");
+      if (t) g_photos_loader_pid = t->id;
+    }
 
     win->user_data = app;
     win->draw = photos_draw;
@@ -618,6 +887,22 @@ void photos_open(const char *path) {
     win->on_key = photos_on_key;
     win->on_close = photos_on_close;
     win->app_type = 12;
+
+    g_photos_app = app;
+    g_photos_win = win;
+
+    app->current_dir[0] = '\0';
+    if (path && path[0] != 0) {
+        strcpy(app->current_dir, path);
+        char *last_slash = strrchr(app->current_dir, '/');
+        if (last_slash) {
+            if (last_slash == app->current_dir) {
+                *(last_slash + 1) = '\0'; // root directory "/"
+            } else {
+                *last_slash = '\0';
+            }
+        }
+    }
 
     photos_refresh_list(app);
   }
@@ -628,7 +913,7 @@ void photos_open(const char *path) {
     for (int i = 0; i < app->count; i++) {
       if (strstr(path, app->filenames[i])) {
         app->selected_idx = i;
-        photos_load_image(app, path, app->file_sizes[i]);
+        photos_request_full(app, path, app->file_sizes[i], i);
         found = 1;
         break;
       }
@@ -651,7 +936,7 @@ void photos_open(const char *path) {
         app->filenames[0][31] = '\0';
         app->file_sizes[0] = 0;
       }
-      photos_load_image(app, path, 0);
+      photos_request_full(app, path, 0, app->selected_idx);
     }
   }
 

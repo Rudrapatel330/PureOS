@@ -4,8 +4,12 @@
 #include "fs.h"
 #include <stdint.h>
 
-#define FAT_ATTR_DIRECTORY 0x10
+#define FAT_ATTR_READ_ONLY 0x01
+#define FAT_ATTR_HIDDEN    0x02
+#define FAT_ATTR_SYSTEM    0x04
 #define FAT_ATTR_VOLUME_ID 0x08
+#define FAT_ATTR_DIRECTORY 0x10
+#define FAT_ATTR_ARCHIVE   0x20
 #define FAT_ROOT_CLUSTER 0 // Custom sentinel for root dir in FAT16
 
 // FAT32 Extended BPB
@@ -98,5 +102,9 @@ int fat_list_files_gui_dir(uint32_t dir_cluster, FileInfo *buffer,
 // For shell/explorer state
 uint32_t fat_get_root_cluster();
 uint32_t fat_resolve_path(const char *path, uint32_t start_cluster);
+
+struct vfs_inode;
+void fat_truncate_inode(struct vfs_inode *inode, const char *name);
+int fat_sync_dir_entry(struct vfs_inode *inode, const char *name);
 
 #endif

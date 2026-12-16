@@ -35,6 +35,11 @@ SECTIONS {
         . = ALIGN(4);
         _bss_start = .;
         *(.bss)
+        *(.bss.*)
+        *(.lbss)
+        *(.lbss.*)
+        *(.sbss)
+        *(.sbss.*)
         *(COMMON)
         . = ALIGN(4);
         _bss_end = .;

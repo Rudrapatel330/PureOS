@@ -125,5 +125,6 @@ void usb_init();
 void usb_register_hcd(usb_hcd_t *hcd);
 void usb_new_device(usb_hcd_t *hcd, uint8_t port, uint32_t speed);
 void usb_poll();
+int usb_validate_config_desc(const uint8_t *buf, uint32_t len);
 
 #endif // USB_H

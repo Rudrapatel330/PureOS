@@ -44,13 +44,16 @@ int main(int argc, char **argv) {
     return cmd_cat(argc, argv);
   if (strcmp(cmd, "echo") == 0)
     return cmd_echo(argc, argv);
-  if (strcmp(cmd, "purebox") == 0) {
+    
+  if (strcmp(cmd, "purebox") == 0 || strcmp(cmd, "busybox") == 0 || 
+      strcmp(cmd, "purebox.exe") == 0 || strcmp(cmd, "busybox.exe") == 0 || 
+      strcmp(cmd, "") == 0) {
     if (argc < 2) {
       printf("PureBox v1.0 - Multi-call binary\n");
       printf("Supported commands: ls, cat, echo\n");
       return 0;
     }
-    // Shift arguments and recurse? Or just re-match
+    // Shift arguments and recurse
     argv++;
     argc--;
     return main(argc, argv);

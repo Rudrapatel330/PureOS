@@ -4,8 +4,12 @@
 #include "ramfs.h"
 
 #include "vfs.h"
+#include "vfs_cache.h"
+#include "page_cache.h"
 
 void fs_init() {
+  bcache_init();    // Initialize block cache before any FS mounts
+  page_cache_init();// Initialize unified inode page cache
   vfs_init();
   // Initialize both
   ramfs_init();
@@ -27,7 +31,9 @@ file_entry_t *fs_find(const char *name) {
   extern int ramfs_count;
   
   const char *ram_name = name;
-  if (name[0] == '/') ram_name = name + 1;
+  if (strncmp(ram_name, "/ram/", 5) == 0) ram_name += 5;
+  else if (strncmp(ram_name, "ram/", 4) == 0) ram_name += 4;
+  else if (ram_name[0] == '/') ram_name += 1;
 
   for (int i = 0; i < ramfs_count; i++) {
     if (strcmp(ramfs_files[i].name, ram_name) == 0 || strcmp(ramfs_files[i].name, name) == 0) {
@@ -77,6 +83,9 @@ int fs_list(const char *path, char *buffer, int max_len) {
       len++;
     }
     if (total < max_len - 1) buffer[total++] = '\n';
+    
+    if (node->inode && node->inode->refcount > 0) node->inode->refcount--;
+    kfree(node);
   }
   buffer[total] = 0;
   vfs_close(fd);
@@ -100,19 +109,40 @@ int fs_list_files(const char *path, FileInfo *buffer, int max_files) {
     buffer[count].is_symlink = is_symlink;
     buffer[count].is_dir = (node->inode && (node->inode->mode & VFS_DIRECTORY) && !is_symlink) ? 1 : 0;
     count++;
+    
+    if (node->inode && node->inode->refcount > 0) node->inode->refcount--;
+    kfree(node);
   }
   vfs_close(fd);
   return count;
 }
 
 int fs_read(const char *filename, uint8_t *buffer) {
+  if (!filename || !buffer) return 0;
   vfs_stat_t st;
-  if (vfs_stat(filename, &st) < 0) return 0;
-  int fd = vfs_open(filename, 0);
-  if (fd < 0) return 0;
-  int bytes = vfs_read(fd, buffer, st.size);
-  vfs_close(fd);
-  return bytes;
+  if (vfs_stat(filename, &st) >= 0) {
+    int fd = vfs_open(filename, 0);
+    if (fd >= 0) {
+      int bytes = vfs_read(fd, buffer, st.size);
+      vfs_close(fd);
+      if (bytes > 0) return bytes;
+    }
+  }
+  // Direct FAT fallback if VFS lookup or fd allocation fails
+  int bytes = fat_read_file(filename, buffer);
+  if (bytes > 0) return bytes;
+  if (filename[0] == '/') {
+    bytes = fat_read_file(filename + 1, buffer);
+    if (bytes > 0) return bytes;
+  } else {
+    char with_slash[FS_MAX_FILENAME + 2];
+    with_slash[0] = '/';
+    strncpy(with_slash + 1, filename, FS_MAX_FILENAME);
+    with_slash[FS_MAX_FILENAME + 1] = 0;
+    bytes = fat_read_file(with_slash, buffer);
+    if (bytes > 0) return bytes;
+  }
+  return 0;
 }
 
 int fs_write(const char *filename, const uint8_t *buffer, uint32_t size) {

@@ -1,4 +1,5 @@
 {
-    "cmake.sourceDirectory": "D:/1os copy/opcode/1os/mupdf/thirdparty/curl",
-    "liveServer.settings.port": 5501
+    "cmake.sourceDirectory": "D:/1os-copy/backup/1os/mupdf/thirdparty/curl",
+    "liveServer.settings.port": 5501,
+    "git.ignoreLimitWarning": true
 }

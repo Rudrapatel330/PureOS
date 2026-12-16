@@ -1,7 +1,7 @@
 #include "mp3.h"
 #include "../kernel/heap.h"
 #include "../kernel/string.h"
-#include "ac97.h"
+#include "sound/audio.h"
 
 extern void print_serial(const char *str);
 extern void k_itoa(int n, char *s);
@@ -21,7 +21,7 @@ static uint32_t current_mp3_sample_rate = 44100;
 static uint32_t current_mp3_channels = 2;
 
 void mp3_stop(void) {
-    ac97_stop_playback();
+    audio_stop_playback();
     if (current_mp3_pcm_data) {
         kfree(current_mp3_pcm_data);
         current_mp3_pcm_data = NULL;
@@ -29,23 +29,17 @@ void mp3_stop(void) {
 }
 
 void mp3_get_progress(uint32_t *pos_ms, uint32_t *dur_ms) {
-    extern uint32_t ac97_large_pcm_total;
-    extern uint32_t ac97_samples_played;
-    
+    uint32_t played = 0;
+    uint32_t total = 0;
+    audio_get_playback_progress(&played, &total);
+
     uint64_t samples_per_sec = (uint64_t)current_mp3_sample_rate * current_mp3_channels;
-    if (samples_per_sec == 0) samples_per_sec = 88200; // fallback
-    
+    if (samples_per_sec == 0) samples_per_sec = 96000; // fallback (48000 * 2)
+
     if (dur_ms) {
-        *dur_ms = (uint32_t)(((uint64_t)ac97_large_pcm_total * 1000ULL) / samples_per_sec);
+        *dur_ms = (uint32_t)(((uint64_t)total * 1000ULL) / samples_per_sec);
     }
     if (pos_ms) {
-        // ac97_samples_played tracks completed BDL entries accurately
-        uint32_t played = ac97_samples_played;
-        
-        // Clamp to total
-        if (played > ac97_large_pcm_total)
-            played = ac97_large_pcm_total;
-        
         *pos_ms = (uint32_t)(((uint64_t)played * 1000ULL) / samples_per_sec);
     }
 }
@@ -120,6 +114,13 @@ int mp3_play(const uint8_t *data, uint32_t size) {
                         int out_s = s1 + (int)(((int64_t)(s2 - s1) * idx_frac) / 65536);
                         out_data[i*2 + c] = (int16_t)out_s;
                     }
+
+                    // Cooperative yield every 16384 frames to prevent OS stall
+                    if ((i & 0x3FFF) == 0x3FFF) {
+                        extern void kernel_poll_events(void);
+                        kernel_poll_events();
+                        __asm__ volatile("int $49");
+                    }
                 }
                 
                 kfree(current_mp3_pcm_data);
@@ -127,12 +128,12 @@ int mp3_play(const uint8_t *data, uint32_t size) {
                 current_mp3_sample_rate = 48000;
                 current_mp3_channels = 2;
                 
-                ac97_play_pcm(current_mp3_pcm_data, out_size, 48000, 16, 2);
+                audio_play_pcm(current_mp3_pcm_data, out_size, 48000, 16, 2);
             } else {
                 print_serial("MP3: Resample alloc failed\n");
             }
         } else {
-            ac97_play_pcm(current_mp3_pcm_data, (uint32_t)frames_read * 2 * sizeof(int16_t), 48000, 16, 2);
+            audio_play_pcm(current_mp3_pcm_data, (uint32_t)frames_read * 2 * sizeof(int16_t), 48000, 16, 2);
         }
     }
 

@@ -42,6 +42,7 @@ void ramfs_add_file(const char *name, const char *content) {
   ((char *)f->content)[len] = 0;
 
   f->size = len;
+  f->capacity = len + 1;
   f->flags = 0;
 }
 
@@ -64,6 +65,7 @@ void ramfs_add_binary_file(const char *name, const unsigned char *data,
   }
 
   f->size = size;
+  f->capacity = size;
   f->flags = 0;
 }
 
@@ -79,6 +81,7 @@ int ramfs_mkdir(const char *name) {
   strncpy(f->name, name, FS_MAX_FILENAME - 1);
   f->name[FS_MAX_FILENAME - 1] = 0;
   f->size = 0;
+  f->capacity = 0;
   f->content = 0;
   f->flags = 1; // 1 = Directory
 
@@ -109,6 +112,7 @@ int ramfs_write(const char *name, const uint8_t *content, uint32_t size) {
     strncpy((char *)f->content, (const char *)content, size);
     ((char *)f->content)[size] = 0;
     f->size = size;
+    f->capacity = size + 1;
     return 1;
   } else {
     // Create new file - need to create a null-terminated string first
@@ -140,6 +144,39 @@ static int ramfs_vfs_read(vfs_inode_t *inode, file_handle_t *file, uint32_t offs
   return size;
 }
 
+static int ramfs_vfs_write(vfs_inode_t *inode, file_handle_t *file, uint32_t offset, uint32_t size,
+                           const uint8_t *buffer) {
+  (void)file;
+  if (!inode || inode->impl >= (uint32_t)ramfs_count)
+    return -1;
+  file_entry_t *f = &ramfs_files[inode->impl];
+  uint32_t new_size = offset + size;
+  if (new_size > (uint32_t)f->capacity) {
+    uint32_t new_cap = (new_size < 65536) ? (new_size * 2) : (new_size + new_size / 2 + 65536);
+    char *new_content = (char *)kmalloc(new_cap + 1);
+    if (!new_content)
+      return -1;
+    if (f->content) {
+      if (f->size > 0) {
+        memcpy(new_content, f->content, f->size);
+      }
+      kfree((void *)f->content);
+    }
+    if (offset > (uint32_t)f->size) {
+      memset(new_content + f->size, 0, offset - f->size);
+    }
+    new_content[new_size] = 0;
+    f->content = new_content;
+    f->capacity = new_cap;
+  }
+  if (new_size > (uint32_t)f->size) {
+    f->size = new_size;
+    inode->size = new_size;
+  }
+  memcpy((void *)(f->content + offset), buffer, size);
+  return size;
+}
+
 static vfs_dentry_t *ramfs_get_vfs_node(int index) {
   if (index < 0 || index >= ramfs_count)
     return 0;
@@ -160,7 +197,7 @@ static vfs_dentry_t *ramfs_get_vfs_node(int index) {
       inode->symlink_target[f->size] = 0;
     }
   } else {
-    inode->mode = (f->flags == 1) ? (VFS_DIRECTORY | 0555) : (VFS_FILE | 0444);
+    inode->mode = (f->flags == 1) ? (VFS_DIRECTORY | 0755) : (VFS_FILE | 0666);
   }
   inode->impl = index;
   extern file_operations_t ramfs_file_ops;
@@ -185,6 +222,7 @@ int ramfs_create_symlink(const char *name, vfs_inode_t *link_inode) {
   memcpy((char *)f->content, link_inode->symlink_target, tlen);
   ((char *)f->content)[tlen] = 0;
   f->size = tlen;
+  f->capacity = tlen + 1;
   f->flags = 2; // 2 = symlink
 
   // Free the caller's inode (we stored the data ourselves)
@@ -204,17 +242,31 @@ static vfs_dentry_t *ramfs_vfs_readdir(vfs_inode_t *inode, uint32_t index) {
 static vfs_dentry_t *ramfs_vfs_finddir(vfs_inode_t *dir, const char *name) {
   if (!(dir->mode & VFS_DIRECTORY))
     return 0;
+  extern int strcasecmp(const char *, const char *);
   for (int i = 0; i < ramfs_count; i++) {
-    if (strcmp(ramfs_files[i].name, name) == 0) {
+    if (strcmp(ramfs_files[i].name, name) == 0 || strcasecmp(ramfs_files[i].name, name) == 0) {
       return ramfs_get_vfs_node(i);
     }
   }
   return 0;
 }
 
+static int ramfs_vfs_create(vfs_inode_t *dir, const char *name, uint32_t mode) {
+  (void)dir;
+  (void)mode;
+  uint8_t empty = 0;
+  return ramfs_write(name, &empty, 0) ? 0 : -1;
+}
+
+static int ramfs_vfs_unlink(vfs_inode_t *dir, const char *name) {
+  (void)dir;
+  extern int ramfs_delete(const char *);
+  return ramfs_delete(name) ? 0 : -1;
+}
+
 file_operations_t ramfs_file_ops = {
   ramfs_vfs_read,
-  0,
+  ramfs_vfs_write,
   0,
   0,
   ramfs_vfs_readdir
@@ -223,10 +275,10 @@ file_operations_t ramfs_file_ops = {
 inode_operations_t ramfs_inode_ops = {
   ramfs_vfs_finddir,
   0,
+  ramfs_vfs_unlink,
   0,
-  0,
-  0,  // create
-  0   // rename
+  ramfs_vfs_create,
+  0
 };
 
 int ramfs_init() {
@@ -342,4 +394,32 @@ int ramfs_delete(const char *name) {
 
   ramfs_count--;
   return 1;
+}
+
+void make_safe_ram_name(const char *orig_name, char *safe_out, int max_len) {
+  if (!orig_name || !safe_out || max_len <= 0) return;
+  int len = strlen(orig_name);
+  if (len < max_len) {
+    strcpy(safe_out, orig_name);
+    return;
+  }
+  // Find extension
+  const char *dot = NULL;
+  for (int i = len - 1; i >= 0; i--) {
+    if (orig_name[i] == '.') {
+      dot = orig_name + i;
+      break;
+    }
+  }
+  int ext_len = dot ? strlen(dot) : 0;
+  if (!dot || ext_len >= max_len - 1 || ext_len > 8) {
+    strncpy(safe_out, orig_name, max_len - 1);
+    safe_out[max_len - 1] = 0;
+    return;
+  }
+  int stem_max = (max_len - 1) - ext_len;
+  if (stem_max < 1) stem_max = 1;
+  strncpy(safe_out, orig_name, stem_max);
+  safe_out[stem_max] = 0;
+  strcat(safe_out, dot);
 }

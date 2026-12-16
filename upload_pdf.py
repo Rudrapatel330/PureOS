@@ -2,29 +2,7 @@ import os
 import struct
 import sys
 
-def upload_to_pure_data(file_path):
-    if not os.path.exists(file_path):
-        print(f"Error: {file_path} not found.")
-        return
-
-    disk_path = 'pureos.img'
-    disk_offset = 50 * 1024 * 1024 # 50MB
-    if not os.path.exists(disk_path):
-        print(f"Error: {disk_path} not found. Run make_debug_disk.py first.")
-        return
-
-    file_name = os.path.basename(file_path)
-    # Convert to 8.3 format
-    name_part, ext_part = os.path.splitext(file_name)
-    name_part = name_part[:8].upper().ljust(8)
-    ext_part = ext_part[1:4].upper().ljust(3)
-    fat_name = (name_part + ext_part).encode('ascii')
-
-    with open(file_path, 'rb') as f:
-        file_data = f.read()
-    
-    file_size = len(file_data)
-
+def upload_single_target(disk_path, disk_offset, fat_name, file_data, file_size, name_part, ext_part, file_name):
     with open(disk_path, 'r+b') as f:
         # Read BPB from offset
         f.seek(disk_offset + 11)
@@ -43,11 +21,15 @@ def upload_to_pure_data(file_path):
         root_start = fat_start + (fat_count * sectors_per_fat * bytes_per_sector)
         data_start = root_start + (root_entries * 32)
 
+        # Read FAT table early
+        f.seek(fat_start)
+        fat_raw = f.read(sectors_per_fat * bytes_per_sector)
+        num_entries = len(fat_raw) // 2
+        fat_data = list(struct.unpack(f'<{num_entries}H', fat_raw))
+
         # 1. Scan root directory
         f.seek(root_start)
         entry_offset = -1
-        file_exists = False
-        
         dir_data = f.read(root_entries * 32)
         for i in range(root_entries):
             entry = dir_data[i*32 : (i+1)*32]
@@ -60,23 +42,21 @@ def upload_to_pure_data(file_path):
             else:
                 existing_name = entry[0:11]
                 if existing_name == fat_name:
-                    file_exists = True
+                    # Overwrite existing file: free old cluster chain
+                    entry_offset = root_start + i * 32
+                    first_c = struct.unpack('<H', entry[26:28])[0]
+                    curr = first_c
+                    while curr >= 2 and curr < num_entries and curr < 0xFFF8:
+                        nxt = fat_data[curr]
+                        fat_data[curr] = 0x0000
+                        curr = nxt
                     break
 
-        if file_exists:
-            print(f"Error: {file_name} already exists on disk. Skipping upload.")
-            return
-
         if entry_offset == -1:
-            print("Error: No free root directory entries.")
-            return
+            print(f"Error on {disk_path}: No free root directory entries.")
+            return False
 
         # 2. Find free clusters
-        f.seek(fat_start)
-        fat_raw = f.read(sectors_per_fat * bytes_per_sector)
-        num_entries = len(fat_raw) // 2
-        fat_data = list(struct.unpack(f'<{num_entries}H', fat_raw))
-        
         free_clusters = []
         needed_clusters = (file_size + cluster_size - 1) // cluster_size
         for i in range(2, len(fat_data)):
@@ -86,8 +66,8 @@ def upload_to_pure_data(file_path):
                     break
         
         if len(free_clusters) < needed_clusters:
-            print("Error: Not enough free space.")
-            return
+            print(f"Error on {disk_path}: Not enough free space.")
+            return False
 
         # 3. Write file data
         for i, cluster in enumerate(free_clusters):
@@ -115,6 +95,45 @@ def upload_to_pure_data(file_path):
         f.write(entry_struct)
 
         print(f"Successfully uploaded {file_name} to {disk_path} as {name_part.strip()}.{ext_part.strip()}")
+        return True
+
+def upload_to_pure_data(file_path):
+    if not os.path.exists(file_path):
+        print(f"Error: {file_path} not found.")
+        return
+
+    targets = []
+    if os.path.exists('pure_data.img'):
+        targets.append(('pure_data.img', 0))
+    if os.path.exists('pureos_nvme.img'):
+        targets.append(('pureos_nvme.img', 0))
+    if os.path.exists('pureos.img'):
+        targets.append(('pureos.img', 50 * 1024 * 1024))
+    if os.path.exists('pureos_boot.img'):
+        targets.append(('pureos_boot.img', 50 * 1024 * 1024))
+    if os.path.exists('pureos_uefi.img'):
+        targets.append(('pureos_uefi.img', 50 * 1024 * 1024))
+
+    if not targets:
+        print("Error: no disk targets found.")
+        return
+
+    file_name = os.path.basename(file_path)
+    name_part, ext_part = os.path.splitext(file_name)
+    name_part = name_part[:8].upper().ljust(8)
+    ext_part = ext_part[1:4].upper().ljust(3)
+    fat_name = (name_part + ext_part).encode('ascii')
+
+    with open(file_path, 'rb') as f:
+        file_data = f.read()
+    
+    file_size = len(file_data)
+
+    for disk_path, disk_offset in targets:
+        try:
+            upload_single_target(disk_path, disk_offset, fat_name, file_data, file_size, name_part, ext_part, file_name)
+        except Exception as e:
+            print(f"Error uploading {file_name} to {disk_path}: {e}")
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:

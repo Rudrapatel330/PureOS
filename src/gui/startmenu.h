@@ -12,5 +12,7 @@ int startmenu_get_x();
 int startmenu_get_y();
 int startmenu_get_w();
 int startmenu_get_h();
+void startmenu_invalidate_glass(void);
+void startmenu_invalidate_glass_if_intersect(int x, int y, int w, int h);
 
 #endif

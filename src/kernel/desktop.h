@@ -6,6 +6,7 @@
 
 // Initialize desktop (load wallpaper etc)
 void desktop_init();
+void desktop_preload_icons();
 
 // Draw full desktop (or init buffer)
 void desktop_draw();
@@ -42,6 +43,8 @@ void desktop_draw_overlay();
 // Exposed buffer for Compositor
 extern uint32_t *desktop_buffer;
 void draw_icon(int x, int y, int w, int h, int type, uint32_t *target);
+void draw_icon_clip(int x, int y, int w, int h, int type, uint32_t *target,
+                    int clip_x, int clip_y, int clip_w, int clip_h);
 
 // Global Search Bar
 extern int search_active;

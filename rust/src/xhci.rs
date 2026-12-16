@@ -1,13 +1,69 @@
 use xhci::accessor::Mapper;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::hid_report::{HidMouseProfile, decode_mouse_packet, parse_mouse_report_descriptor};
+
+static XHCI_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static XHCI_IRQ_LOCK: AtomicBool = AtomicBool::new(false);
+static XHCI_CMD_LOCK: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+unsafe fn irq_save_disable() -> u64 {
+    let rflags: u64;
+    core::arch::asm!(
+        "pushfq; pop {0}; cli",
+        out(reg) rflags
+    );
+    rflags
+}
+
+#[inline(always)]
+unsafe fn irq_restore(rflags: u64) {
+    if (rflags & (1 << 9)) != 0 {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
+}
+
+#[inline(always)]
+unsafe fn dma_wmb() {
+    core::arch::asm!("sfence", options(nostack, preserves_flags));
+}
+
+#[inline(always)]
+unsafe fn dma_rmb() {
+    core::arch::asm!("lfence", options(nostack, preserves_flags));
+}
+
+pub unsafe fn validate_config_desc_buffer(buf: *const u8, parse_len: usize) -> bool {
+    if buf.is_null() || parse_len < 9 {
+        return false;
+    }
+    let total_len = ((core::ptr::read_volatile(buf.add(3)) as u16) << 8
+                   | core::ptr::read_volatile(buf.add(2)) as u16) as usize;
+    if total_len < 9 || total_len > 4096 {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset < parse_len {
+        if offset + 2 > parse_len {
+            return false;
+        }
+        let desc_len = core::ptr::read_volatile(buf.add(offset)) as usize;
+        if desc_len < 2 || offset + desc_len > parse_len {
+            return false;
+        }
+        offset += desc_len;
+    }
+    true
+}
 
 #[derive(Clone)]
 struct MemoryMapper;
 
 impl Mapper for MemoryMapper {
     unsafe fn map(&mut self, phys_base: usize, _bytes: usize) -> NonZeroUsize {
-        // Our kernel identity-maps MMIO addresses (0xF0000000+).
-        NonZeroUsize::new(phys_base).unwrap()
+        // Our kernel identity-maps MMIO addresses (0xF0000000+); fallback 1 should never be hit when bar_ptr != 0.
+        NonZeroUsize::new(phys_base).unwrap_or(NonZeroUsize::new_unchecked(1))
     }
 
     fn unmap(&mut self, _virt_base: usize, _bytes: usize) {
@@ -16,6 +72,7 @@ impl Mapper for MemoryMapper {
 }
 
 extern "C" {
+    fn kernel_diag_band(y_start: u32, height: u32, color: u32);
     fn print_serial(s: *const u8);
     fn set_xhci_debug_msg(s: *const u8);
     fn get_timer_ticks() -> u32;
@@ -23,17 +80,44 @@ extern "C" {
     fn kernel_poll_events();
 }
 
-// ---- PORTSC bits (spec 5.4.8) used by the round-2 port scan ----
+// ---- PORTSC bits (xHCI spec 5.4.8 / Linux xhci-port.h) ----
 const PORTSC_CCS: u32 = 1 << 0;
+const PORTSC_PED: u32 = 1 << 1;
+const PORTSC_OCA: u32 = 1 << 3;
 const PORTSC_PR: u32 = 1 << 4;
+const PORTSC_PLS_MASK: u32 = 0xF << 5;
 const PORTSC_PP: u32 = 1 << 9;
+const PORTSC_SPEED_MASK: u32 = 0xF << 10;
+const PORTSC_PIC_MASK: u32 = 0x3 << 14;
+const PORTSC_CSC: u32 = 1 << 17;
 const PORTSC_PRC: u32 = 1 << 21;
-const PORTSC_PLC: u32 = 1 << 22;
-const PORTSC_CSC: u32 = 1 << 23;
-const PORTSC_W1C_CHANGES: u32 = PORTSC_PRC | PORTSC_PLC | PORTSC_CSC;
+const _PORTSC_PLC: u32 = 1 << 22;
+const PORTSC_WAKE_MASK: u32 = 0x7 << 25;
+const PORTSC_DEV_REM: u32 = 1 << 30;
+const PORTSC_RO: u32 = PORTSC_CCS | PORTSC_OCA | PORTSC_SPEED_MASK | PORTSC_DEV_REM;
+const PORTSC_RWS: u32 = PORTSC_PLS_MASK | PORTSC_PP | PORTSC_PIC_MASK | PORTSC_WAKE_MASK;
 
+#[inline(always)]
+fn portsc_neutral(state: u32) -> u32 {
+    (state & PORTSC_RO) | (state & PORTSC_RWS)
+}
+
+static mut XHCI_OPS_BASE: usize = 0;
 static mut XHCI_PORTS_BASE: usize = 0;
 static mut XHCI_MAX_PORTS: u32 = 0;
+static mut XHCI_PROBED_PORTS: u32 = 0;
+static mut XHCI_CSZ_64: bool = false;
+static mut XHCI_CTX_STEP_U32: usize = 8; // 8 u32s (32-byte) or 16 u32s (64-byte)
+
+#[inline(always)]
+unsafe fn input_slot_ctx(input_ctx: *mut u32) -> *mut u32 {
+    input_ctx.add(XHCI_CTX_STEP_U32)
+}
+
+#[inline(always)]
+unsafe fn input_ep_ctx(input_ctx: *mut u32, dci: usize) -> *mut u32 {
+    input_ctx.add(XHCI_CTX_STEP_U32 + dci * XHCI_CTX_STEP_U32)
+}
 
 unsafe fn portsc_addr(port: u32) -> *mut u32 {
     (XHCI_PORTS_BASE + ((port as usize - 1) * 0x10)) as *mut u32
@@ -108,16 +192,20 @@ extern "C" {
 }
 
 pub unsafe fn visual_debug(color: u32, row: u32) {
-    let fb = core::ptr::read_volatile(&framebuffer);
-    if !fb.is_null() {
-        let sw = core::ptr::read_volatile(&screen_width) as u32;
-        let offset = sw * (row * 6); // 6 rows spacing down from the top
-        fast_fill(fb.offset(offset as isize), color, sw * 5); // 5 pixels thick
-    }
+    kernel_diag_band(650 + row * 15, 12, color);
 }
 
 #[no_mangle]
 pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
+    if bar_ptr == 0 {
+        unsafe { print_serial(b"RUST xHCI: ABORT - NULL BAR pointer!\n\0".as_ptr()); }
+        return 1;
+    }
+    if XHCI_INITIALIZED.swap(true, Ordering::AcqRel) {
+        unsafe { print_serial(b"RUST xHCI: Already initialized, skipping duplicate init.\n\0".as_ptr()); }
+        return 0;
+    }
+    let tsc_global_init = rdtsc();
     unsafe {
         visual_debug(0xFFFF0000, 1); // Red: Start of init
         print_serial(b"RUST xHCI: Initializing controller...\n\0".as_ptr());
@@ -133,49 +221,32 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     unsafe { visual_debug(0xFF00FF00, 2); } // Green: Capability read success
     if caplength == 0 || caplength == 0xFF {
         unsafe { print_serial(b"RUST xHCI: ABORT - Invalid caplength (MMIO read failed)!\n\0".as_ptr()); }
+        XHCI_INITIALIZED.store(false, Ordering::Release);
         return 1;
     }
 
-    // BIOS Handoff (USB Legacy Support)
+    // Read HCCPARAMS1 (offset 0x10) to detect Context Size (CSZ)
+    let hccparams1_raw = unsafe { core::ptr::read_volatile((bar_ptr + 0x10) as *const u32) };
+    let csz = (hccparams1_raw >> 2) & 1;
     unsafe {
-        let hccparams1 = core::ptr::read_volatile((bar_ptr + 0x10) as *const u32);
-        let mut xecp = (hccparams1 >> 16) & 0xFFFF;
-        if xecp != 0 && xecp != 0xFFFF {
-            let mut ptr = bar_ptr + (xecp as usize * 4);
-            let mut safe_guard = 0;
-            while xecp != 0 && safe_guard < 32 {
-                safe_guard += 1;
-                let cap = core::ptr::read_volatile(ptr as *const u32);
-                let cap_id = cap & 0xFF;
-                let next_ptr = (cap >> 8) & 0xFF;
-
-                if cap == 0xFFFFFFFF {
-                    print_serial(b"RUST xHCI: xecp read 0xFFFFFFFF - Aborting handoff!\n\0".as_ptr());
-                    break;
-                }
-
-                if cap_id == 1 { // USB Legacy Support
-                    print_serial(b"RUST xHCI: Found USB Legacy Support. Requesting OS ownership...\n\0".as_ptr());
-                    set_xhci_debug_msg(b"xHCI: BIOS Handoff - Found Legacy Support...\0".as_ptr());
-                    print_serial(b"RUST xHCI: Stealth Takeover: Clearing BIOS Owned Semaphore directly...\n\0".as_ptr());
-                    set_xhci_debug_msg(b"xHCI: Stealth Takeover initialized...\0".as_ptr());
-                    
-                    // 1. Force clear BIOS Owned Semaphore (Bit 16), but DO NOT set OS Owned Semaphore (Bit 24)
-                    core::ptr::write_volatile(ptr as *mut u32, cap & !(1 << 16));
-                    
-                    // 2. Wait ~50ms to let the SMM realize it has been disconnected gracefully
-                    wait_ticks(13);
-                    
-                    // 3. Carefully disable all SMI enables in USBLEGCTLSTS (Offset +4)
-                    let ctl_sts_ptr = ptr + 4;
-                    core::ptr::write_volatile(ctl_sts_ptr as *mut u32, 0);
-                    break;
-                }
-
-                if next_ptr == 0 { break; }
-                ptr += next_ptr as usize * 4;
-            }
+        XHCI_CSZ_64 = csz == 1;
+        XHCI_CTX_STEP_U32 = if XHCI_CSZ_64 { 16 } else { 8 };
+        if XHCI_CSZ_64 {
+            print_serial(b"RUST xHCI: Controller uses 64-byte contexts (CSZ=1)\n\0".as_ptr());
+        } else {
+            print_serial(b"RUST xHCI: Controller uses 32-byte contexts (CSZ=0)\n\0".as_ptr());
         }
+    }
+
+    // BIOS Handoff (USB Legacy Support)
+    // The BIOS-to-OS handoff was already performed cleanly by src/drivers/pci.c
+    // (USBLEGSUP bit 24 claimed, BIOS bit 16 cleared, SMI disabled in USBLEGCTLSTS)
+    // before calling rust_xhci_init.
+    // Redundant writes to USBLEGSUP / USBLEGCTLSTS are avoided here to prevent
+    // firmware SMM traps on real laptop hardware.
+    unsafe {
+        print_serial(b"RUST xHCI: BIOS handoff handled by PCI layer.\n\0".as_ptr());
+        set_xhci_debug_msg(b"xHCI: BIOS handoff complete (PCI)\0".as_ptr());
     }
 
     // Reset the controller
@@ -186,6 +257,7 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     }
     
     // Stop the controller first
+    unsafe { XHCI_OPS_BASE = bar_ptr + caplength as usize; }
     registers.operational.usbcmd.update_volatile(|w| {
         w.clear_run_stop();
     });
@@ -202,6 +274,7 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
             }
             break;
         }
+        core::hint::spin_loop();
     }
 
     unsafe {
@@ -212,28 +285,44 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
         w.set_host_controller_reset();
     });
     
-    // Wait for reset to complete (wall-clock bounded)
+    // Wait for reset to complete (wall-clock bounded + open-bus check)
     let t_rst = now_ticks();
     let tsc_rst = rdtsc();
     while registers.operational.usbcmd.read_volatile().host_controller_reset() {
+        let raw_sts = unsafe { core::ptr::read_volatile((bar_ptr + caplength as usize + 0x04) as *const u32) };
+        if raw_sts == 0xFFFF_FFFF {
+            unsafe { print_serial(b"RUST xHCI: ABORT - Open bus during reset!\n\0".as_ptr()); }
+            XHCI_INITIALIZED.store(false, Ordering::Release);
+            return 1;
+        }
         if ticks_elapsed_since(t_rst) >= TICKS_1S || tsc_ms_elapsed(tsc_rst) >= 1500 {
             unsafe {
-                print_serial(b"RUST xHCI: Controller reset TIMEOUT!\n\0".as_ptr());
-                set_xhci_debug_msg(b"xHCI: Reset TIMEOUT (continuing)!\0".as_ptr());
+                print_serial(b"RUST xHCI: Controller reset TIMEOUT - aborting init!\n\0".as_ptr());
+                set_xhci_debug_msg(b"xHCI: Reset TIMEOUT (aborting)!\0".as_ptr());
             }
-            break;
+            XHCI_INITIALIZED.store(false, Ordering::Release);
+            return 1;
         }
+        core::hint::spin_loop();
     }
     let t_cnr = now_ticks();
     let tsc_cnr = rdtsc();
     while registers.operational.usbsts.read_volatile().controller_not_ready() {
+        let raw_sts = unsafe { core::ptr::read_volatile((bar_ptr + caplength as usize + 0x04) as *const u32) };
+        if raw_sts == 0xFFFF_FFFF {
+            unsafe { print_serial(b"RUST xHCI: ABORT - Open bus waiting for CNR!\n\0".as_ptr()); }
+            XHCI_INITIALIZED.store(false, Ordering::Release);
+            return 1;
+        }
         if ticks_elapsed_since(t_cnr) >= TICKS_1S || tsc_ms_elapsed(tsc_cnr) >= 1500 {
             unsafe {
-                print_serial(b"RUST xHCI: CNR never cleared (continuing)!\n\0".as_ptr());
-                set_xhci_debug_msg(b"xHCI: CNR TIMEOUT (continuing)!\0".as_ptr());
+                print_serial(b"RUST xHCI: CNR never cleared - aborting init!\n\0".as_ptr());
+                set_xhci_debug_msg(b"xHCI: CNR TIMEOUT (aborting)!\0".as_ptr());
             }
-            break;
+            XHCI_INITIALIZED.store(false, Ordering::Release);
+            return 1;
         }
+        core::hint::spin_loop();
     }
 
     unsafe {
@@ -255,12 +344,45 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     // Size = 256 * 8 = 2048 bytes (must be 64-byte aligned, kmalloc_ap gives 4096-byte alignment)
     let mut dcbaap_phys = 0u32;
     let dcbaap_ptr = crate::heap::kmalloc_ap(2048, &mut dcbaap_phys);
-    if dcbaap_ptr.is_null() {
-        unsafe { print_serial(b"RUST xHCI: Failed to allocate DCBAAP\n\0".as_ptr()); }
+    if dcbaap_ptr.is_null() || dcbaap_phys == 0 {
+        unsafe { print_serial(b"RUST xHCI: Failed to allocate DCBAAP (or phys 0)\n\0".as_ptr()); }
+        XHCI_INITIALIZED.store(false, Ordering::Release);
         return 1;
     }
     // Clear DCBAA
     unsafe { core::ptr::write_bytes(dcbaap_ptr, 0, 2048); }
+
+    // Allocate Scratchpad Buffers if required by host controller (Haiku xHCI specification parity)
+    let hcsparams2_raw = unsafe { core::ptr::read_volatile((bar_ptr + 0x08) as *const u32) };
+    let max_sc_buffers = (((hcsparams2_raw >> 21) & 0x1F) << 5) | ((hcsparams2_raw >> 27) & 0x1F);
+    if max_sc_buffers > 0 && max_sc_buffers <= 1024 {
+        unsafe {
+            print_serial(b"RUST xHCI: Controller requires scratchpad buffers: \0".as_ptr());
+            let mut buf = [0u8; 16];
+            print_serial(format_num(max_sc_buffers as usize, &mut buf).as_ptr());
+            print_serial(b" pages\n\0".as_ptr());
+        }
+        let mut sc_array_phys = 0u32;
+        let sc_array = crate::heap::kmalloc_ap(max_sc_buffers as usize * 8, &mut sc_array_phys) as *mut u64;
+        if !sc_array.is_null() && sc_array_phys != 0 {
+            unsafe { core::ptr::write_bytes(sc_array as *mut u8, 0, max_sc_buffers as usize * 8); }
+            for sc_idx in 0..max_sc_buffers as usize {
+                let mut sc_page_phys = 0u32;
+                let sc_page = crate::heap::kmalloc_ap(4096, &mut sc_page_phys);
+                if !sc_page.is_null() && sc_page_phys != 0 {
+                    unsafe {
+                        core::ptr::write_bytes(sc_page as *mut u8, 0, 4096);
+                        core::ptr::write_volatile(sc_array.add(sc_idx), sc_page_phys as u64);
+                    }
+                }
+            }
+            unsafe {
+                let dcbaa = dcbaap_ptr as *mut u64;
+                core::ptr::write_volatile(dcbaa.add(0), sc_array_phys as u64);
+            }
+        }
+    }
+
     registers.operational.dcbaap.update_volatile(|w| {
         w.set(dcbaap_phys as u64);
     });
@@ -268,8 +390,9 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     // Allocate Command Ring (1 page = 4096 bytes)
     let mut cmd_ring_phys = 0u32;
     let cmd_ring_ptr = crate::heap::kmalloc_ap(4096, &mut cmd_ring_phys);
-    if cmd_ring_ptr.is_null() {
-        unsafe { print_serial(b"RUST xHCI: Failed to allocate Command Ring\n\0".as_ptr()); }
+    if cmd_ring_ptr.is_null() || cmd_ring_phys == 0 {
+        unsafe { print_serial(b"RUST xHCI: Failed to allocate Command Ring (or phys 0)\n\0".as_ptr()); }
+        XHCI_INITIALIZED.store(false, Ordering::Release);
         return 1;
     }
     unsafe { core::ptr::write_bytes(cmd_ring_ptr, 0, 4096); }
@@ -286,8 +409,9 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     let erst_ptr = crate::heap::kmalloc_ap(16, &mut erst_phys);
     let mut erst_seg_phys = 0u32;
     let erst_seg_ptr = crate::heap::kmalloc_ap(4096, &mut erst_seg_phys);
-    if erst_ptr.is_null() || erst_seg_ptr.is_null() {
-        unsafe { print_serial(b"RUST xHCI: Failed to allocate Event Ring\n\0".as_ptr()); }
+    if erst_ptr.is_null() || erst_phys == 0 || erst_seg_ptr.is_null() || erst_seg_phys == 0 {
+        unsafe { print_serial(b"RUST xHCI: Failed to allocate Event Ring (or phys 0)\n\0".as_ptr()); }
+        XHCI_INITIALIZED.store(false, Ordering::Release);
         return 1;
     }
     unsafe { 
@@ -357,6 +481,7 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     }
 
     unsafe {
+        visual_debug(0xFFFF00FF, 5); // Magenta: Controller running
         print_serial(b"RUST xHCI: Controller running successfully!\n\0".as_ptr());
         set_xhci_debug_msg(b"xHCI: Controller running successfully!\0".as_ptr());
         XHCI_STAGE = 1;
@@ -394,8 +519,10 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
     // 4 passes x ~128ms (~0.5s worst case). A TSC absolute timeout of 3s
     // backstops the entire scan even when PIT ticks are frozen.
     unsafe {
+        visual_debug(0xFF00FFFF, 6); // Cyan: Port scanning
         XHCI_PORTS_BASE = bar_ptr + caplength.get() as usize + 0x400;
         XHCI_MAX_PORTS = max_ports as u32;
+        XHCI_PROBED_PORTS = 0;
 
         power_ports_once();
 
@@ -410,8 +537,8 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
             }
             pass += 1;
             // Absolute TSC timeout for the entire port scan phase
-            if tsc_ms_elapsed(tsc_scan) >= 3000 {
-                print_serial(b"RUST xHCI: Port scan absolute timeout (3s)\n\0".as_ptr());
+            if tsc_ms_elapsed(tsc_scan) >= 2000 || tsc_ms_elapsed(tsc_global_init) >= 3500 {
+                print_serial(b"RUST xHCI: Port scan absolute timeout\n\0".as_ptr());
                 break;
             }
             if pass % 2 == 0 {
@@ -432,6 +559,10 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
 
         let mut p = 1u32;
         while p <= max_ports as u32 && p <= 32 {
+            if tsc_ms_elapsed(tsc_global_init) >= 5000 {
+                print_serial(b"RUST xHCI: Global budget expired during port enumeration\n\0".as_ptr());
+                break;
+            }
             if connected_mask & (1 << (p - 1)) != 0 {
                 try_enumerate_port(p);
             }
@@ -439,610 +570,99 @@ pub extern "C" fn rust_xhci_init(bar_ptr: usize) -> u32 {
         }
     }
 
-    // Phase 4: Identify devices and configure HID keyboard
+    // Phase 4: Identify devices and configure HID keyboard, mouse, MTP, and BT
     unsafe {
-        for i in 0..XHCI_NUM_DEVICES as usize {
-            let dev = &mut XHCI_DEVICES[i];
-            let slot_id = dev.slot_id;
-
-            let mut buf = [0u8; 16];
-            // Allocate a buffer for the device descriptor (18 bytes, but align to 64)
-            let mut desc_buf_phys = 0u32;
-            let desc_buf = crate::heap::kmalloc_ap(64, &mut desc_buf_phys) as *mut u8;
-            core::ptr::write_bytes(desc_buf, 0, 64);
-
-            // Send GET_DESCRIPTOR (Device) via control transfer on EP0
-            // Setup Stage TRB: bmRequestType=0x80 (IN), bRequest=6 (GET_DESCRIPTOR),
-            // wValue=0x0100 (Device Desc), wIndex=0, wLength=18
-            let setup_lo: u32 = 0x80 | (6 << 8) | (0x0100 << 16); // bmRequestType | bRequest | wValue
-            let setup_hi: u32 = 0 | (18 << 16); // wIndex | wLength
-
-            // Push Setup Stage TRB (Type 2) on EP0 ring
-            // Dword 2: TRB Transfer Length = 8, Dword 3: Type=2, TRT=3 (IN Data Stage), IDT=1, IOC=0
-            push_ep0_trb(dev, setup_lo, setup_hi, 8, (2 << 10) | (3 << 16) | (1 << 6));
-
-            // Push Data Stage TRB (Type 3) on EP0 ring
-            // Points to desc_buf, Transfer Length = 18, Direction = IN (bit 16 of dword3 = 1)
-            push_ep0_trb(dev, desc_buf_phys as u32, (desc_buf_phys as u64 >> 32) as u32,
-                         18, (3 << 10) | (1 << 16) | (1 << 5)); // IOC=1 (bit 5)
-
-            // Push Status Stage TRB (Type 4) on EP0 ring
-            // Direction = OUT (bit 16 = 0) for IN transfers, IOC=1
-            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 5));
-
-            core::ptr::write_volatile(&mut XHCI_TRANSFER_DONE, 0);
-            
-            // Ring doorbell for this slot (doorbell index = slot_id, target = 1 for EP0)
-            ring_doorbell(slot_id, 1);
-
-            // Wait for Transfer Event completion (wall-clock bounded; events
-            // are serviced by the 250 Hz timer-tick poll within ~4 ms)
-            let t_xfer = now_ticks();
-            let tsc_xfer = rdtsc();
-            while core::ptr::read_volatile(&XHCI_TRANSFER_DONE) == 0 {
-                if ticks_elapsed_since(t_xfer) >= TICKS_1S || tsc_ms_elapsed(tsc_xfer) >= 1500 {
-                    print_serial(b"RUST xHCI: Timeout waiting for GET_DESCRIPTOR\n\0".as_ptr());
-                    break;
-                }
-                rust_xhci_handle_irq(core::ptr::null());
-                wait_ticks(1);
-            }
-
-            if core::ptr::read_volatile(&XHCI_TRANSFER_DONE) != 0 {
-                // Parse device descriptor
-                let dev_class = core::ptr::read_volatile(desc_buf.add(4));
-                let dev_subclass = core::ptr::read_volatile(desc_buf.add(5));
-                let dev_protocol = core::ptr::read_volatile(desc_buf.add(6));
-
-                print_serial(b"RUST xHCI: Device Class: \0".as_ptr());
-                print_serial(format_num(dev_class as usize, &mut buf).as_ptr());
-                print_serial(b" SubClass: \0".as_ptr());
-                print_serial(format_num(dev_subclass as usize, &mut buf).as_ptr());
-                print_serial(b" Protocol: \0".as_ptr());
-                print_serial(format_num(dev_protocol as usize, &mut buf).as_ptr());
-                print_serial(b"\n\0".as_ptr());
-            }
-
-            // Now get Configuration Descriptor to find the HID interface and interrupt endpoint
-            let mut cfg_buf_phys = 0u32;
-            let cfg_buf = crate::heap::kmalloc_ap(256, &mut cfg_buf_phys) as *mut u8;
-            core::ptr::write_bytes(cfg_buf, 0, 256);
-
-            // GET_DESCRIPTOR (Configuration), wValue=0x0200, wLength=64 first pass
-            let setup_lo2: u32 = 0x80 | (6 << 8) | (0x0200 << 16);
-            let setup_hi2: u32 = 0 | (64 << 16);
-
-            push_ep0_trb(dev, setup_lo2, setup_hi2, 8, (2 << 10) | (3 << 16) | (1 << 6));
-            push_ep0_trb(dev, cfg_buf_phys as u32, (cfg_buf_phys as u64 >> 32) as u32,
-                         64, (3 << 10) | (1 << 16) | (1 << 5));
-            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 5));
-            
-            core::ptr::write_volatile(&mut XHCI_TRANSFER_DONE, 0);
-            ring_doorbell(slot_id, 1);
-
-            let t_xfer2 = now_ticks();
-            let tsc_xfer2 = rdtsc();
-            while core::ptr::read_volatile(&XHCI_TRANSFER_DONE) == 0 {
-                if ticks_elapsed_since(t_xfer2) >= TICKS_1S || tsc_ms_elapsed(tsc_xfer2) >= 1500 { break; }
-                rust_xhci_handle_irq(core::ptr::null());
-                wait_ticks(1);
-            }
-
-            // Parse configuration descriptor to find HID keyboard interface.
-            // Composite devices (kbd+mouse+consumer) ship configs longer than the
-            // initial 64-byte read, so refetch at full length when needed.
-            if core::ptr::read_volatile(&XHCI_TRANSFER_DONE) != 0 {
-                let total_len = ((core::ptr::read_volatile(cfg_buf.add(3)) as u16) << 8
-                              | core::ptr::read_volatile(cfg_buf.add(2)) as u16) as usize;
-                let mut parse_buf = cfg_buf;
-                let mut parse_len = if total_len < 64 { total_len } else { 64 };
-
-                if total_len > 64 && total_len <= 4096 {
-                    let mut full_buf_phys = 0u32;
-                    let full_buf = crate::heap::kmalloc_ap(4096, &mut full_buf_phys) as *mut u8;
-                    if !full_buf.is_null() {
-                        core::ptr::write_bytes(full_buf, 0, 4096);
-
-                        // GET_DESCRIPTOR (Configuration) again, wLength = total length
-                        let setup_lo_full: u32 = 0x80 | (6 << 8) | (0x0200 << 16);
-                        let setup_hi_full: u32 = (total_len as u32) << 16;
-
-                        push_ep0_trb(dev, setup_lo_full, setup_hi_full, 8, (2 << 10) | (3 << 16) | (1 << 6));
-                        push_ep0_trb(dev, full_buf_phys as u32, (full_buf_phys as u64 >> 32) as u32,
-                                     total_len as u32, (3 << 10) | (1 << 16) | (1 << 5));
-                        push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 5));
-
-                        core::ptr::write_volatile(&mut XHCI_TRANSFER_DONE, 0);
-                        ring_doorbell(slot_id, 1);
-
-                        let t_xfer3 = now_ticks();
-                        let tsc_xfer3 = rdtsc();
-                        while core::ptr::read_volatile(&XHCI_TRANSFER_DONE) == 0 {
-                            if ticks_elapsed_since(t_xfer3) >= TICKS_1S || tsc_ms_elapsed(tsc_xfer3) >= 1500 { break; }
-                            rust_xhci_handle_irq(core::ptr::null());
-                            wait_ticks(1);
-                        }
-
-                        if core::ptr::read_volatile(&XHCI_TRANSFER_DONE) != 0 {
-                            parse_buf = full_buf;
-                            parse_len = total_len;
-                            print_serial(b"RUST xHCI: Full config descriptor fetched\n\0".as_ptr());
-                        }
-                    }
-                }
-
-                let mut offset = 0usize;
-                let mut is_keyboard = false;
-                let mut found_ep = false;
-                let mut ep_addr: u8 = 0;
-                let mut ep_interval: u8 = 0;
-                let mut ep_max_packet: u16 = 0;
-                let mut kb_iface_num: u8 = 0;
-
-                let mut is_mtp = false;
-                let mut found_mtp_in = false;
-                let mut found_mtp_out = false;
-                let mut mtp_in_addr: u8 = 0;
-                let mut mtp_out_addr: u8 = 0;
-                let mut mtp_in_max_pkt: u16 = 512;
-                let mut mtp_out_max_pkt: u16 = 512;
-
-                let mut is_bt = false;
-                let mut found_bt_int = false;
-                let mut bt_int_addr: u8 = 0;
-                let mut bt_int_max_pkt: u16 = 64;
-                let mut bt_int_interval: u8 = 1;
-                let mut found_bt_bulk_out = false;
-                let mut bt_bulk_out_addr: u8 = 0;
-                let mut bt_bulk_out_max_pkt: u16 = 64;
-
-                while offset + 1 < parse_len {
-                    let desc_len = core::ptr::read_volatile(parse_buf.add(offset)) as usize;
-                    let desc_type = core::ptr::read_volatile(parse_buf.add(offset + 1));
-
-                    if desc_len == 0 { break; }
-
-                    // Interface Descriptor (type 4)
-                    if desc_type == 4 && desc_len >= 9 {
-                        let iface_class = core::ptr::read_volatile(parse_buf.add(offset + 5));
-                        let iface_subclass = core::ptr::read_volatile(parse_buf.add(offset + 6));
-                        let iface_protocol = core::ptr::read_volatile(parse_buf.add(offset + 7));
-
-                        print_serial(b"RUST xHCI: Interface Class: \0".as_ptr());
-                        print_serial(format_num(iface_class as usize, &mut buf).as_ptr());
-                        print_serial(b" Sub: \0".as_ptr());
-                        print_serial(format_num(iface_subclass as usize, &mut buf).as_ptr());
-                        print_serial(b" Proto: \0".as_ptr());
-                        print_serial(format_num(iface_protocol as usize, &mut buf).as_ptr());
-                        print_serial(b"\n\0".as_ptr());
-
-                        // New interface boundary: endpoint descriptors below belong
-                        // to this interface only (composite devices).
-                        is_keyboard = iface_class == 3 && iface_subclass == 1 && iface_protocol == 1;
-                        if is_keyboard {
-                            kb_iface_num = core::ptr::read_volatile(parse_buf.add(offset + 2));
-                            XHCI_STAGE = 4;
-                            print_serial(b"RUST xHCI: *** KEYBOARD FOUND! ***\n\0".as_ptr());
-                            set_xhci_debug_msg(b"xHCI: Keyboard interface found!\0".as_ptr());
-                        }
-
-                        // MTP / Mobile Device Interface detection:
-                        // Only match Still Image/MTP (Class 6, Sub 1, Proto 1) or PTP.
-                        // Reset is_mtp on every interface boundary.
-                        is_mtp = (iface_class == 6 && iface_subclass == 1 && iface_protocol == 1)
-                              || (iface_class == 6 && iface_subclass == 1 && iface_protocol == 0);
-                        if is_mtp {
-                            print_serial(b"RUST xHCI: *** MOBILE PHONE / MTP INTERFACE FOUND! ***\n\0".as_ptr());
-                            set_xhci_debug_msg(b"xHCI: Mobile MTP interface found!\0".as_ptr());
-                        }
-
-                        // Bluetooth Controller Interface detection (Class 0xE0, Sub 1, Proto 1)
-                        is_bt = (iface_class == 0xE0 && iface_subclass == 1 && iface_protocol == 1)
-                             || (iface_class == 0xE0 && iface_subclass == 1)
-                             || (iface_class == 0xE0);
-                        if is_bt {
-                            print_serial(b"RUST xHCI: *** BLUETOOTH CONTROLLER FOUND! ***\n\0".as_ptr());
-                            set_xhci_debug_msg(b"xHCI: Bluetooth Wireless controller found!\0".as_ptr());
-                        }
-                    }
-
-                    // Endpoint Descriptor (type 5)
-                    if desc_type == 5 && desc_len >= 7 {
-                        let cur_ep_addr = core::ptr::read_volatile(parse_buf.add(offset + 2));
-                        let cur_ep_attribs = core::ptr::read_volatile(parse_buf.add(offset + 3));
-                        let cur_ep_max_pkt = (core::ptr::read_volatile(parse_buf.add(offset + 5)) as u16) << 8
-                                           | (core::ptr::read_volatile(parse_buf.add(offset + 4)) as u16);
-                        let cur_ep_interval = core::ptr::read_volatile(parse_buf.add(offset + 6));
-
-                        print_serial(b"RUST xHCI:   EP addr=0x\0".as_ptr());
-                        print_serial(format_hex(cur_ep_addr as u32, &mut buf).as_ptr());
-                        print_serial(b" attr=0x\0".as_ptr());
-                        print_serial(format_hex(cur_ep_attribs as u32, &mut buf).as_ptr());
-                        print_serial(b" maxpkt=\0".as_ptr());
-                        print_serial(format_num(cur_ep_max_pkt as usize, &mut buf).as_ptr());
-                        print_serial(b"\n\0".as_ptr());
-
-                        // Keyboard Interrupt IN endpoint
-                        if is_keyboard && !found_ep {
-                            if (cur_ep_attribs & 0x03) == 0x03 && (cur_ep_addr & 0x80) != 0 {
-                                ep_addr = cur_ep_addr;
-                                ep_max_packet = cur_ep_max_pkt;
-                                ep_interval = cur_ep_interval;
-                                found_ep = true;
-                                print_serial(b"RUST xHCI: Found Keyboard Interrupt Endpoint\n\0".as_ptr());
-                            }
-                        }
-
-                        // Bluetooth Interrupt IN endpoint (HCI Events) & Bulk OUT endpoint (HCI Commands)
-                        if is_bt {
-                            if (cur_ep_attribs & 0x03) == 0x03 && (cur_ep_addr & 0x80) != 0 && !found_bt_int {
-                                bt_int_addr = cur_ep_addr;
-                                bt_int_max_pkt = cur_ep_max_pkt;
-                                bt_int_interval = cur_ep_interval;
-                                found_bt_int = true;
-                                print_serial(b"RUST xHCI: Found Bluetooth Interrupt IN Endpoint\n\0".as_ptr());
-                            } else if (cur_ep_attribs & 0x03) == 0x02 && (cur_ep_addr & 0x80) == 0 && !found_bt_bulk_out {
-                                bt_bulk_out_addr = cur_ep_addr;
-                                bt_bulk_out_max_pkt = cur_ep_max_pkt;
-                                found_bt_bulk_out = true;
-                                print_serial(b"RUST xHCI: Found Bluetooth Bulk OUT Endpoint\n\0".as_ptr());
-                            }
-                        }
-
-                        // Mobile MTP Bulk endpoints (lock once found so later interfaces can't overwrite)
-                        if is_mtp {
-                            if (cur_ep_attribs & 0x03) == 0x02 { // Bulk
-                                if (cur_ep_addr & 0x80) != 0 {
-                                    if !found_mtp_in {
-                                        mtp_in_addr = cur_ep_addr;
-                                        mtp_in_max_pkt = cur_ep_max_pkt;
-                                        found_mtp_in = true;
-                                        print_serial(b"RUST xHCI: Found MTP Bulk IN Endpoint\n\0".as_ptr());
-                                    }
-                                } else {
-                                    if !found_mtp_out {
-                                        mtp_out_addr = cur_ep_addr;
-                                        mtp_out_max_pkt = cur_ep_max_pkt;
-                                        found_mtp_out = true;
-                                        print_serial(b"RUST xHCI: Found MTP Bulk OUT Endpoint\n\0".as_ptr());
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    offset += desc_len;
-                }
-
-                if is_keyboard && found_ep {
-                    // Step 1: SET_CONFIGURATION (bRequest=9, wValue=1)
-                    let setup_lo3: u32 = 0x00 | (9 << 8) | (1 << 16); // Host-to-Device, SET_CONFIGURATION, config=1
-                    let setup_hi3: u32 = 0; // wIndex=0, wLength=0
-
-                    push_ep0_trb(dev, setup_lo3, setup_hi3, 8, (2 << 10) | (0 << 16) | (1 << 6)); // TRT=0 (No Data)
-                    push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5)); // Status IN, IOC
-                    
-                    core::ptr::write_volatile(&mut XHCI_TRANSFER_DONE, 0);
-                    ring_doorbell(slot_id, 1);
-
-                    let t_setcfg = now_ticks();
-                    while core::ptr::read_volatile(&XHCI_TRANSFER_DONE) == 0 {
-                        if ticks_elapsed_since(t_setcfg) >= TICKS_1S { break; }
-                        rust_xhci_handle_irq(core::ptr::null());
-                        wait_ticks(1);
-                    }
-                    print_serial(b"RUST xHCI: SET_CONFIGURATION done\n\0".as_ptr());
-
-                    // Step 2: SET_PROTOCOL to Boot Protocol (bRequest=0x0B, wValue=0)
-                    // bmRequestType = 0x21 (class, interface, host-to-device)
-                    let setup_lo4: u32 = 0x21 | (0x0B << 8) | (0 << 16);
-                    let setup_hi4: u32 = kb_iface_num as u32; // wIndex = keyboard interface
-
-                    push_ep0_trb(dev, setup_lo4, setup_hi4, 8, (2 << 10) | (0 << 16) | (1 << 6));
-                    push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
-                    
-                    core::ptr::write_volatile(&mut XHCI_TRANSFER_DONE, 0);
-                    ring_doorbell(slot_id, 1);
-
-                    let t_setproto = now_ticks();
-                    while core::ptr::read_volatile(&XHCI_TRANSFER_DONE) == 0 {
-                        if ticks_elapsed_since(t_setproto) >= TICKS_1S { break; }
-                        rust_xhci_handle_irq(core::ptr::null());
-                        wait_ticks(1);
-                    }
-                    print_serial(b"RUST xHCI: SET_PROTOCOL (Boot) done\n\0".as_ptr());
-
-                    // Step 2b: SET_IDLE(0): report only on change (bRequest=0x0A)
-                    let setup_lo5: u32 = 0x21 | (0x0A << 8) | (0 << 16);
-                    let setup_hi5: u32 = kb_iface_num as u32;
-
-                    push_ep0_trb(dev, setup_lo5, setup_hi5, 8, (2 << 10) | (0 << 16) | (1 << 6));
-                    push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
-
-                    core::ptr::write_volatile(&mut XHCI_TRANSFER_DONE, 0);
-                    ring_doorbell(slot_id, 1);
-
-                    let t_setidle = now_ticks();
-                    while core::ptr::read_volatile(&XHCI_TRANSFER_DONE) == 0 {
-                        if ticks_elapsed_since(t_setidle) >= TICKS_1S { break; }
-                        rust_xhci_handle_irq(core::ptr::null());
-                        wait_ticks(1);
-                    }
-                    print_serial(b"RUST xHCI: SET_IDLE(0) done\n\0".as_ptr());
-
-                    // Step 3: Configure Endpoint - tell xHCI about the interrupt IN endpoint
-                    let ep_num = ep_addr & 0x0F; // Endpoint number (1-15)
-                    let ep_dir = (ep_addr >> 7) & 1; // 1 = IN
-                    // DCI (Device Context Index) = ep_num * 2 + ep_dir
-                    let dci = (ep_num as u32) * 2 + (ep_dir as u32);
-
-                    // Allocate interrupt endpoint Transfer Ring
-                    let mut int_ring_phys = 0u32;
-                    let int_ring = crate::heap::kmalloc_ap(4096, &mut int_ring_phys) as *mut u32;
-                    core::ptr::write_bytes(int_ring, 0, 1024);
-
-                    // Re-use input context, clear it
-                    let input_ctx = dev.input_ctx as *mut u32;
-                    core::ptr::write_bytes(input_ctx, 0, 1024);
-
-                    // Input Control Context: Add flag for Slot (A0) and the endpoint (A[dci])
-                    core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << dci));
-
-                    // Slot Context: Update Context Entries to include the new endpoint
-                    // (spec 6.2.2: Speed DW0[23:20], Root Hub Port Number DW1[23:16])
-                    let slot_ctx = input_ctx.add(8);
-                    core::ptr::write_volatile(slot_ctx.add(0), (dci << 27) | ((dev.speed & 0xF) << 20)); // Context Entries = dci, Speed
-                    core::ptr::write_volatile(slot_ctx.add(1), ((dev.port) & 0xFF) << 16); // Root Hub Port Number
-
-                    // Endpoint Context at offset 0x20 + dci * 0x20 (each context = 32 bytes = 8 u32s)
-                    let ep_ctx = input_ctx.add(8 + (dci as usize) * 8);
-
-                    // EP Type for Interrupt IN = 7, CErr = 3, MaxPacketSize, Interval
-                    // FS/LS descriptor bInterval is milliseconds; the EP context
-                    // field is an exponent of 125us units. Convert: smallest i with
-                    // 2^i >= ms, then +3 (8x125us per ms). HS/SS pass through as-is.
-                    let interval_val: u32 = if dev.speed >= 3 {
-                        ep_interval as u32
-                    } else {
-                        let mut e: u32 = 0;
-                        while e < 10 && (1u32 << e) < ep_interval as u32 {
-                            e += 1;
-                        }
-                        e + 3
-                    };
-                    core::ptr::write_volatile(ep_ctx.add(0), (interval_val as u32) << 16); // Interval
-                    core::ptr::write_volatile(ep_ctx.add(1),
-                        (3 << 1) |                          // CErr = 3
-                        (7 << 3) |                          // EP Type = Interrupt IN
-                        ((ep_max_packet as u32 & 0x7FF) << 16) // Max Packet Size
-                    );
-
-                    let int_ring_ptr = int_ring_phys as u64;
-                    core::ptr::write_volatile(ep_ctx.add(2), (int_ring_ptr as u32) | 1); // DCS = 1
-                    core::ptr::write_volatile(ep_ctx.add(3), (int_ring_ptr >> 32) as u32);
-                    core::ptr::write_volatile(ep_ctx.add(4), 8); // Average TRB Length
-
-                    // Send Configure Endpoint Command (Type 12)
-                    print_serial(b"RUST xHCI: Sending Configure Endpoint Command...\n\0".as_ptr());
-                    core::ptr::write_volatile(&mut XHCI_LAST_SLOT_ID, 0);
-                    push_command_trb(dev.input_ctx_phys as u32, (dev.input_ctx_phys as u64 >> 32) as u32, 0,
-                                     (12 << 10) | (slot_id << 24));
-
-                    let t_cfgep = now_ticks();
-                    while core::ptr::read_volatile(&XHCI_LAST_SLOT_ID) == 0 {
-                        if ticks_elapsed_since(t_cfgep) >= TICKS_1S {
-                            print_serial(b"RUST xHCI: Timeout Configure Endpoint\n\0".as_ptr());
-                            break;
-                        }
-                        rust_xhci_handle_irq(core::ptr::null());
-                        wait_ticks(1);
-                    }
-
-                    if core::ptr::read_volatile(&XHCI_LAST_SLOT_ID) != 255 {
-                        print_serial(b"RUST xHCI: Configure Endpoint SUCCESS!\n\0".as_ptr());
-
-                        // Save keyboard state
-                        XHCI_KB_SLOT = slot_id;
-                        XHCI_KB_DCI = dci;
-                        XHCI_KB_INT_RING = int_ring as u64;
-                        XHCI_KB_INT_PHYS = int_ring_phys as u64;
-                        XHCI_KB_INT_ENQ = 0;
-                        XHCI_KB_INT_CYCLE = 1;
-
-                        // Allocate HID report buffer (8 bytes for boot keyboard)
-                        let mut hid_buf_phys = 0u32;
-                        let hid_buf = crate::heap::kmalloc_ap(64, &mut hid_buf_phys) as *mut u8;
-                        core::ptr::write_bytes(hid_buf, 0, 64);
-                        XHCI_KB_HID_BUF = hid_buf as u64;
-                        XHCI_KB_HID_PHYS = hid_buf_phys as u64;
-
-                        // Queue first interrupt IN transfer
-                        queue_keyboard_transfer();
-
-                        XHCI_STAGE = 5;
-                        dev.configured = true;
-                        print_serial(b"RUST xHCI: Keyboard HID polling ACTIVE!\n\0".as_ptr());
-                        set_xhci_debug_msg(b"xHCI: Keyboard polling ACTIVE!\0".as_ptr());
-                    } else {
-                        print_serial(b"RUST xHCI: Configure Endpoint FAILED\n\0".as_ptr());
-                        set_xhci_debug_msg(b"xHCI: Configure Endpoint FAILED!\0".as_ptr());
-                    }
-                }
-
-                if found_mtp_in && found_mtp_out {
-                    print_serial(b"RUST xHCI: Configuring Mobile / MTP endpoints...\n\0".as_ptr());
-
-                    // If SET_CONFIGURATION wasn't done yet, do it now
-                    if !is_keyboard || !found_ep {
-                        let setup_lo: u32 = 0x00 | (9 << 8) | (1 << 16);
-                        let setup_hi: u32 = 0;
-                        push_ep0_trb(dev, setup_lo, setup_hi, 8, (2 << 10) | (0 << 16) | (1 << 6));
-                        push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
-                        core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
-                        ring_doorbell(slot_id, 1);
-                        let t_setcfg = now_ticks();
-                        while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-                            if ticks_elapsed_since(t_setcfg) >= TICKS_1S { break; }
-                            rust_xhci_handle_irq(core::ptr::null());
-                            wait_ticks(1);
-                        }
-                    }
-
-                    let ep_in_num = (mtp_in_addr & 0x0F) as u32;
-                    let dci_in = ep_in_num * 2 + 1;
-
-                    let ep_out_num = (mtp_out_addr & 0x0F) as u32;
-                    let dci_out = ep_out_num * 2 + 0;
-
-                    let max_dci = if dci_in > dci_out { dci_in } else { dci_out };
-
-                    if mtp_in_max_pkt == 0 { mtp_in_max_pkt = 512; }
-                    if mtp_out_max_pkt == 0 { mtp_out_max_pkt = 512; }
-
-                    print_serial(b"RUST xHCI: MTP Endpoints IN=0x\0".as_ptr());
-                    print_serial(format_hex(mtp_in_addr as u32, &mut buf).as_ptr());
-                    print_serial(b" (dci=\0".as_ptr());
-                    print_serial(format_num(dci_in as usize, &mut buf).as_ptr());
-                    print_serial(b", pkt=\0".as_ptr());
-                    print_serial(format_num(mtp_in_max_pkt as usize, &mut buf).as_ptr());
-                    print_serial(b") OUT=0x\0".as_ptr());
-                    print_serial(format_hex(mtp_out_addr as u32, &mut buf).as_ptr());
-                    print_serial(b" (dci=\0".as_ptr());
-                    print_serial(format_num(dci_out as usize, &mut buf).as_ptr());
-                    print_serial(b", pkt=\0".as_ptr());
-                    print_serial(format_num(mtp_out_max_pkt as usize, &mut buf).as_ptr());
-                    print_serial(b")\n\0".as_ptr());
-
-                    let mut in_ring_phys = 0u32;
-                    let in_ring = crate::heap::kmalloc_ap(4096, &mut in_ring_phys) as *mut u32;
-                    core::ptr::write_bytes(in_ring, 0, 1024);
-
-                    let mut out_ring_phys = 0u32;
-                    let out_ring = crate::heap::kmalloc_ap(4096, &mut out_ring_phys) as *mut u32;
-                    core::ptr::write_bytes(out_ring, 0, 1024);
-
-                    let input_ctx = dev.input_ctx as *mut u32;
-                    core::ptr::write_bytes(input_ctx, 0, 1024);
-
-                    // Input Control Context: Add Slot + Bulk IN + Bulk OUT
-                    core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << dci_in) | (1 << dci_out));
-
-                    // Slot Context:
-                    let slot_ctx = input_ctx.add(8);
-                    core::ptr::write_volatile(slot_ctx.add(0), (max_dci << 27) | ((dev.speed & 0xF) << 20));
-                    core::ptr::write_volatile(slot_ctx.add(1), ((dev.port) & 0xFF) << 16);
-
-                    // Bulk IN Context:
-                    let ep_in_ctx = input_ctx.add(8 + (dci_in as usize) * 8);
-                    core::ptr::write_volatile(ep_in_ctx.add(0), 0);
-                    core::ptr::write_volatile(ep_in_ctx.add(1), (3 << 1) | (6 << 3) | ((mtp_in_max_pkt as u32 & 0x7FF) << 16));
-                    let in_ptr = in_ring_phys as u64;
-                    core::ptr::write_volatile(ep_in_ctx.add(2), (in_ptr as u32) | 1);
-                    core::ptr::write_volatile(ep_in_ctx.add(3), (in_ptr >> 32) as u32);
-                    core::ptr::write_volatile(ep_in_ctx.add(4), mtp_in_max_pkt as u32);
-
-                    // Bulk OUT Context:
-                    let ep_out_ctx = input_ctx.add(8 + (dci_out as usize) * 8);
-                    core::ptr::write_volatile(ep_out_ctx.add(0), 0);
-                    core::ptr::write_volatile(ep_out_ctx.add(1), (3 << 1) | (2 << 3) | ((mtp_out_max_pkt as u32 & 0x7FF) << 16));
-                    let out_ptr = out_ring_phys as u64;
-                    core::ptr::write_volatile(ep_out_ctx.add(2), (out_ptr as u32) | 1);
-                    core::ptr::write_volatile(ep_out_ctx.add(3), (out_ptr >> 32) as u32);
-                    core::ptr::write_volatile(ep_out_ctx.add(4), mtp_out_max_pkt as u32);
-
-                    // Send Configure Endpoint Command
-                    core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
-                    push_command_trb(dev.input_ctx_phys as u32, (dev.input_ctx_phys as u64 >> 32) as u32, 0,
-                                     (12 << 10) | (slot_id << 24));
-
-                    let t_cfgep = now_ticks();
-                    while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
-                        if ticks_elapsed_since(t_cfgep) >= TICKS_1S {
-                            print_serial(b"RUST xHCI: Timeout Configure Endpoint for MTP\n\0".as_ptr());
-                            break;
-                        }
-                        rust_xhci_handle_irq(core::ptr::null());
-                        wait_ticks(1);
-                    }
-
-                    if core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) != 255 {
-                        print_serial(b"RUST xHCI: MTP Configure Endpoint SUCCESS!\n\0".as_ptr());
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_SLOT, slot_id);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DCI, dci_in);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DCI, dci_out);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_RING, in_ring as u64);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_PHYS, in_ring_phys as u64);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_ENQ, 0);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_CYCLE, 1);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_RING, out_ring as u64);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_PHYS, out_ring_phys as u64);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_ENQ, 0);
-                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_CYCLE, 1);
-
-                        if core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DMA_BUF) == 0 {
-                            let mut dma_phys = 0u32;
-                            let dma_buf = crate::heap::kmalloc_ap(16384, &mut dma_phys) as *mut u8;
-                            core::ptr::write_bytes(dma_buf, 0, 16384);
-                            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DMA_BUF, dma_buf as u64);
-                            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DMA_PHYS, dma_phys as u64);
-                        }
-                        if core::ptr::read_volatile(&raw const XHCI_MTP_IN_DMA_BUF) == 0 {
-                            let mut dma_phys = 0u32;
-                            let dma_buf = crate::heap::kmalloc_ap(16384, &mut dma_phys) as *mut u8;
-                            core::ptr::write_bytes(dma_buf, 0, 16384);
-                            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DMA_BUF, dma_buf as u64);
-                            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DMA_PHYS, dma_phys as u64);
-                        }
-                        dev.configured = true;
-                        print_serial(b"RUST xHCI: Mobile Data Transfer Ready!\n\0".as_ptr());
-                        set_xhci_debug_msg(b"xHCI: Mobile MTP ready!\0".as_ptr());
-                    } else {
-                        print_serial(b"RUST xHCI: MTP Configure Endpoint FAILED\n\0".as_ptr());
-                    }
-                }
-
-                if !is_keyboard && !is_mtp && found_bt_int {
-                    print_serial(b"RUST xHCI: Configuring Bluetooth endpoints...\n\0".as_ptr());
-                    configure_bt_device(i, bt_int_addr, bt_int_max_pkt, bt_int_interval, bt_bulk_out_addr, bt_bulk_out_max_pkt);
-                }
-            }
+        if tsc_ms_elapsed(tsc_global_init) >= 7000 {
+            clear_probed_port_csc();
+            visual_debug(0xFFFFFFFF, 7); // White: xHCI init complete (timed out safely)
+            return 0;
         }
+        for i in 0..XHCI_NUM_DEVICES as usize {
+            configure_usb_device(i, false, true);
+        }
+        clear_probed_port_csc();
+    }
+
+    unsafe {
+        visual_debug(0xFFFFFFFF, 7); // White: xHCI init complete
     }
 
     0
+}
+
+#[inline(always)]
+unsafe fn set_xhci_stage_at_least(stage: u32) {
+    if XHCI_STAGE < stage {
+        XHCI_STAGE = stage;
+    }
+}
+
+unsafe fn disable_slot(slot_id: u32) {
+    if slot_id == 0 {
+        return;
+    }
+    push_command_trb(0, 0, 0, (10 << 10) | (slot_id << 24));
+    let dcbaa = XHCI_DCBAAP as *mut u64;
+    if dcbaa as usize != 0 {
+        core::ptr::write_volatile(dcbaa.add(slot_id as usize), 0);
+    }
+}
+
+unsafe fn clear_probed_port_csc() {
+    if XHCI_PORTS_BASE == 0 || XHCI_MAX_PORTS == 0 {
+        return;
+    }
+    let max_ports = if XHCI_MAX_PORTS > 32 { 32 } else { XHCI_MAX_PORTS };
+    let mut p = 1u32;
+    while p <= max_ports {
+        let paddr = portsc_addr(p);
+        let status = core::ptr::read_volatile(paddr);
+        if status == 0xFFFF_FFFF {
+            break;
+        }
+        let port_bit = 1u32 << (p - 1);
+        if (status & PORTSC_CSC) != 0 && ((XHCI_PROBED_PORTS & port_bit) != 0 || (status & PORTSC_CCS) == 0) {
+            core::ptr::write_volatile(paddr, portsc_neutral(status) | PORTSC_CSC);
+        }
+        p += 1;
+    }
 }
 
 // Round-3: force Port Power ON exactly once per port. Repeated PP writes
 // every pass churned real-silicon link states and generated endless port
 // change events; QEMU ignores PP entirely so only HW noticed.
 unsafe fn power_ports_once() {
-    let max_ports = XHCI_MAX_PORTS;
+    let max_ports = if XHCI_MAX_PORTS > 32 { 32 } else { XHCI_MAX_PORTS };
     let mut port = 1u32;
     while port <= max_ports {
         let paddr = portsc_addr(port);
         let val = core::ptr::read_volatile(paddr);
-        core::ptr::write_volatile(paddr, (val | PORTSC_W1C_CHANGES | PORTSC_PP) & !PORTSC_PR);
+        if val == 0xFFFF_FFFF {
+            break;
+        }
+        if (val & PORTSC_PP) == 0 {
+            // Haiku PS_CLEAR / Linux port_state_to_neutral: never write 1 to PED, PR, or W1C change bits.
+            core::ptr::write_volatile(paddr, portsc_neutral(val) | PORTSC_PP);
+        }
         port += 1;
     }
 }
 
-// One scan pass across all ports: clears stale W1C change bits, then
-// reports which ports currently show CCS.
+// One scan pass across all ports: reports which ports currently show CCS (without modifying PORTSC)
 unsafe fn scan_ports_connected() -> u32 {
-    let max_ports = XHCI_MAX_PORTS;
+    let max_ports = if XHCI_MAX_PORTS > 32 { 32 } else { XHCI_MAX_PORTS };
     let mut mask = 0u32;
     let mut port = 1u32;
     while port <= max_ports {
         let paddr = portsc_addr(port);
-        let val = core::ptr::read_volatile(paddr);
-        let write_val = (val | PORTSC_W1C_CHANGES) & !PORTSC_PR;
-        core::ptr::write_volatile(paddr, write_val);
-
         let status = core::ptr::read_volatile(paddr);
+        if status == 0xFFFF_FFFF {
+            break;
+        }
         XHCI_LAST_SCAN_PORT = port;
         XHCI_LAST_SCAN_PORTSC = status;
 
-        if status & PORTSC_CCS != 0 && port <= 32 {
+        if status & PORTSC_CCS != 0 {
             mask |= 1 << (port - 1);
         }
         port += 1;
@@ -1050,98 +670,125 @@ unsafe fn scan_ports_connected() -> u32 {
     mask
 }
 
-// Enumerate one port end-to-end: reset, Enable Slot, Address Device.
 unsafe fn try_enumerate_port(port: u32) -> bool {
+    try_enumerate_port_opts(port, true)
+}
+
+// Enumerate one port end-to-end: reset, Enable Slot, Address Device.
+unsafe fn try_enumerate_port_opts(port: u32, emit_bootlog: bool) -> bool {
+    if port == 0 || port > 32 {
+        return false;
+    }
+    XHCI_PROBED_PORTS |= 1u32 << (port - 1);
+
     let mut buf = [0u8; 16];
     let paddr = portsc_addr(port);
+    let portsc_val = core::ptr::read_volatile(paddr);
+    if portsc_val == 0xFFFF_FFFF || (portsc_val & PORTSC_CCS) == 0 {
+        return false;
+    }
 
     print_serial(b"RUST xHCI: Device connected on Port \0".as_ptr());
     print_serial(format_num(port as usize, &mut buf).as_ptr());
     print_serial(b"\n\0".as_ptr());
-    set_xhci_debug_msg(b"xHCI: Device connected! Resetting port...\0".as_ptr());
+    if emit_bootlog {
+        set_xhci_debug_msg(b"xHCI: Device connected! Resetting port...\0".as_ptr());
+    }
 
-    // Reset the port (Set PR)
-    let w1c_mask = 0x00FE0000u32;
-    let portsc_val = core::ptr::read_volatile(paddr);
-    let mut reset_val = portsc_val & !w1c_mask;
-    reset_val |= PORTSC_PR;
+    // Reset the port (Set PR) using neutral mask so PED and W1C bits are never touched.
+    let reset_val = portsc_neutral(portsc_val) | PORTSC_PR;
 
     print_serial(b"RUST xHCI: Resetting port...\n\0".as_ptr());
     core::ptr::write_volatile(paddr, reset_val);
 
-    // Wait for Port Reset Change (PRC) - tick-bounded (~200 ms) so a wedged
-    // port can never stall boot. Round-2's 200M uncached-MMIO spin budget
-    // could burn tens of seconds PER PORT on real hardware.
-    let mut prc_ticks = 0u32;
+    // Wait for Port Reset Change (PRC) - bounded by TSC (~150 ms)
+    let tsc_prc = rdtsc();
     loop {
         let status = core::ptr::read_volatile(paddr);
-        if status & PORTSC_PRC != 0 || prc_ticks >= 50 {
+        if status == 0xFFFF_FFFF {
+            return false;
+        }
+        if status & PORTSC_PRC != 0 || tsc_ms_elapsed(tsc_prc) >= 150 {
             break;
         }
         wait_ticks(1);
-        prc_ticks += 1;
     }
 
-    // Wait for Port Enabled (PED) - tick-bounded (~200 ms).
-    let mut ped_ticks = 0u32;
+    // Wait for Port Enabled (PED) - bounded by TSC (~150 ms)
+    let tsc_ped = rdtsc();
     loop {
         let status = core::ptr::read_volatile(paddr);
-        if status & (1 << 1) != 0 || ped_ticks >= 50 {
+        if status == 0xFFFF_FFFF {
+            return false;
+        }
+        if status & PORTSC_PED != 0 || tsc_ms_elapsed(tsc_ped) >= 150 {
             break;
         }
         wait_ticks(1);
-        ped_ticks += 1;
     }
-    if core::ptr::read_volatile(paddr) & (1 << 1) == 0 {
+    let post_ped = core::ptr::read_volatile(paddr);
+    if post_ped == 0xFFFF_FFFF || (post_ped & PORTSC_PED) == 0 {
+        if post_ped != 0xFFFF_FFFF && (post_ped & (PORTSC_PRC | PORTSC_CSC)) != 0 {
+            core::ptr::write_volatile(paddr, portsc_neutral(post_ped) | PORTSC_PRC | PORTSC_CSC);
+        }
         print_serial(b"RUST xHCI: Port did not reach enabled state!\n\0".as_ptr());
-        set_xhci_debug_msg(b"xHCI: Port enable FAILED!\0".as_ptr());
+        if emit_bootlog {
+            set_xhci_debug_msg(b"xHCI: Port enable FAILED!\0".as_ptr());
+        }
         return false;
     }
 
     print_serial(b"RUST xHCI: Port reset complete. Enabled!\n\0".as_ptr());
-    set_xhci_debug_msg(b"xHCI: Port reset complete. Enabling slot...\0".as_ptr());
+    if emit_bootlog {
+        set_xhci_debug_msg(b"xHCI: Port reset complete. Enabling slot...\0".as_ptr());
+    }
 
-    // Hardware delay for physical ports to stabilize
-    let mut delay = 0;
-    while delay < 20000000 {
-        delay += 1;
-        core::arch::asm!("nop");
+    // Hardware delay for physical ports to stabilize (10ms)
+    let t_delay = rdtsc();
+    while tsc_ms_elapsed(t_delay) < 10 {
+        core::arch::asm!("pause");
     }
 
     // Read Port Speed (Bits 13:10)
     let status = core::ptr::read_volatile(paddr);
+    if status == 0xFFFF_FFFF {
+        return false;
+    }
     let speed = (status >> 10) & 0xF;
     print_serial(b"RUST xHCI: Port Speed: \0".as_ptr());
     print_serial(format_num(speed as usize, &mut buf).as_ptr());
     print_serial(b"\n\0".as_ptr());
 
-    // Clear PRC (write 1 to clear)
-    let clear_val = (status & !w1c_mask) | PORTSC_PRC;
-    core::ptr::write_volatile(paddr, clear_val);
+    // Clear PRC and CSC safely (write 1 to clear)
+    core::ptr::write_volatile(paddr, portsc_neutral(status) | PORTSC_PRC | PORTSC_CSC);
 
     // Send Enable Slot Command (Type 9)
     print_serial(b"RUST xHCI: Sending Enable Slot Command...\n\0".as_ptr());
-    XHCI_LAST_SLOT_ID = 0;
+    core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
     push_command_trb(0, 0, 0, 9 << 10);
 
     let t_enab = now_ticks();
     let tsc_enab = rdtsc();
-    while core::ptr::read_volatile(&XHCI_LAST_SLOT_ID) == 0 {
+    while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
         rust_xhci_handle_irq(core::ptr::null());
-        if ticks_elapsed_since(t_enab) >= TICKS_1S || tsc_ms_elapsed(tsc_enab) >= 1000 {
+        if ticks_elapsed_since(t_enab) >= TICKS_1S || tsc_ms_elapsed(tsc_enab) >= 500 {
             print_serial(b"RUST xHCI: Timeout waiting for Slot ID\n\0".as_ptr());
-            set_xhci_debug_msg(b"xHCI: Enable Slot TIMEOUT!\0".as_ptr());
+            if emit_bootlog {
+                set_xhci_debug_msg(b"xHCI: Enable Slot TIMEOUT!\0".as_ptr());
+            }
             break;
         }
     }
 
-    let slot_id = core::ptr::read_volatile(&XHCI_LAST_SLOT_ID);
+    let slot_id = core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID);
     if !(slot_id > 0 && slot_id != 255) {
-        set_xhci_debug_msg(b"xHCI: Enable Slot FAILED!\0".as_ptr());
+        if emit_bootlog {
+            set_xhci_debug_msg(b"xHCI: Enable Slot FAILED!\0".as_ptr());
+        }
         return false;
     }
 
-    XHCI_STAGE = 2;
+    set_xhci_stage_at_least(2);
     print_serial(b"RUST xHCI: Received Slot ID: \0".as_ptr());
     print_serial(format_num(slot_id as usize, &mut buf).as_ptr());
     print_serial(b"\n\0".as_ptr());
@@ -1154,9 +801,16 @@ unsafe fn try_enumerate_port(port: u32) -> bool {
     let mut ep0_ring_phys = 0u32;
     let ep0_ring = crate::heap::kmalloc_ap(4096, &mut ep0_ring_phys) as *mut u32;
 
-    core::ptr::write_bytes(input_ctx, 0, 1024);
-    core::ptr::write_bytes(output_ctx, 0, 1024);
-    core::ptr::write_bytes(ep0_ring, 0, 1024);
+    if input_ctx.is_null() || input_ctx_phys == 0 ||
+       output_ctx.is_null() || output_ctx_phys == 0 ||
+       ep0_ring.is_null() || ep0_ring_phys == 0 {
+        disable_slot(slot_id);
+        return false;
+    }
+
+    core::ptr::write_bytes(input_ctx as *mut u8, 0, 4096);
+    core::ptr::write_bytes(output_ctx as *mut u8, 0, 4096);
+    core::ptr::write_bytes(ep0_ring as *mut u8, 0, 4096);
 
     // Set DCBAA entry for this slot
     let dcbaa = XHCI_DCBAAP as *mut u64;
@@ -1166,17 +820,17 @@ unsafe fn try_enumerate_port(port: u32) -> bool {
     // Dword 1: Add Context Flags (A0 and A1)
     core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << 1));
 
-    // Initialize Slot Context (Offset 0x20 = 8 u32s)
+    // Initialize Slot Context (CSZ-aware offset)
     // Per xHCI spec section 6.2.2:
     //   DW0: Route String [19:0] | Speed [23:20] | MTT [24] | Hub [25] | Context Entries [31:27]
     //   DW1: Max Exit Latency [15:0] | Root Hub Port Number [23:16] | Number of Ports [31:24]
-    let slot_ctx = input_ctx.add(8);
+    let slot_ctx = input_slot_ctx(input_ctx);
     core::ptr::write_volatile(slot_ctx.add(0), (1 << 27) | ((speed & 0xF) << 20)); // Context Entries = 1, Speed, Route String = 0 (root hub port)
     core::ptr::write_volatile(slot_ctx.add(1), (port & 0xFF) << 16); // Root Hub Port Number
     core::ptr::write_volatile(slot_ctx.add(2), 0); // Interrupter Target = 0
 
-    // Initialize EP0 Context (Offset 0x40 = 16 u32s)
-    let ep0_ctx = input_ctx.add(16);
+    // Initialize EP0 Context (CSZ-aware offset: DCI=1)
+    let ep0_ctx = input_ep_ctx(input_ctx, 1);
 
     // xHCI port speeds: 1=Full(12Mb) 2=Low(1.5Mb) 3=High(480Mb) 4=Super
     // EP0 MaxPacketSize: Low=8, Full=64, High=64, Super=512
@@ -1198,52 +852,50 @@ unsafe fn try_enumerate_port(port: u32) -> bool {
 
     // Send Address Device Command (Type 11)
     print_serial(b"RUST xHCI: Sending Address Device Command...\n\0".as_ptr());
-    core::ptr::write_volatile(&mut XHCI_LAST_SLOT_ID, 0);
+    core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
     push_command_trb(input_ctx_phys as u32, (input_ctx_phys as u64 >> 32) as u32, 0, (11 << 10) | (slot_id << 24));
 
     let t_addr = now_ticks();
-    while core::ptr::read_volatile(&XHCI_LAST_SLOT_ID) == 0 {
-        if ticks_elapsed_since(t_addr) >= TICKS_1S {
+    let tsc_addr = rdtsc();
+    while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
+        if ticks_elapsed_since(t_addr) >= TICKS_1S || tsc_ms_elapsed(tsc_addr) >= 500 {
             print_serial(b"RUST xHCI: Timeout waiting for Address Device completion\n\0".as_ptr());
-            set_xhci_debug_msg(b"xHCI: Address Device TIMEOUT!\0".as_ptr());
+            if emit_bootlog {
+                set_xhci_debug_msg(b"xHCI: Address Device TIMEOUT!\0".as_ptr());
+            }
             break;
         }
         rust_xhci_handle_irq(core::ptr::null());
         wait_ticks(1);
     }
 
-    if core::ptr::read_volatile(&XHCI_LAST_SLOT_ID) == 0
-        || core::ptr::read_volatile(&XHCI_LAST_SLOT_ID) == 255
+    if core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0
+        || core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 255
     {
         print_serial(b"RUST xHCI: Address Device FAILED\n\0".as_ptr());
-        set_xhci_debug_msg(b"xHCI: Address Device FAILED!\0".as_ptr());
-        // Disable slot to prevent slot exhaustion
-        push_command_trb(0, 0, 0, (10 << 10) | (slot_id << 24));
-        let dcbaa = XHCI_DCBAAP as *mut u64;
-        if dcbaa as usize != 0 {
-            core::ptr::write_volatile(dcbaa.add(slot_id as usize), 0);
+        if emit_bootlog {
+            set_xhci_debug_msg(b"xHCI: Address Device FAILED!\0".as_ptr());
         }
+        disable_slot(slot_id);
         return false;
     }
 
-    set_xhci_debug_msg(b"xHCI: Address Device SUCCESS! Polling...\0".as_ptr());
+    if emit_bootlog {
+        set_xhci_debug_msg(b"xHCI: Address Device SUCCESS! Polling...\0".as_ptr());
+    }
     print_serial(b"RUST xHCI: Address Device SUCCESS!\n\0".as_ptr());
-    XHCI_STAGE = 3;
+    set_xhci_stage_at_least(3);
 
-    // Save per-device state for Phase 4
-    let mut dev_idx = 4usize;
-    for i in 0..4 {
+    // Save per-device state for Phase 4 / hotplug
+    let mut dev_idx = MAX_XHCI_DEVICES;
+    for i in 0..MAX_XHCI_DEVICES {
         if XHCI_DEVICES[i].slot_id == 0 {
             dev_idx = i;
             break;
         }
     }
-    if dev_idx >= 4 {
-        push_command_trb(0, 0, 0, (10 << 10) | (slot_id << 24));
-        let dcbaa = XHCI_DCBAAP as *mut u64;
-        if dcbaa as usize != 0 {
-            core::ptr::write_volatile(dcbaa.add(slot_id as usize), 0);
-        }
+    if dev_idx >= MAX_XHCI_DEVICES {
+        disable_slot(slot_id);
         return false;
     }
     XHCI_DEVICES[dev_idx].slot_id = slot_id;
@@ -1317,7 +969,8 @@ impl XhciDevice {
     }
 }
 
-static mut XHCI_DEVICES: [XhciDevice; 4] = [XhciDevice::new(); 4];
+const MAX_XHCI_DEVICES: usize = 32;
+static mut XHCI_DEVICES: [XhciDevice; MAX_XHCI_DEVICES] = [XhciDevice::new(); MAX_XHCI_DEVICES];
 static mut XHCI_NUM_DEVICES: u32 = 0;
 
 // ---- Global state for the IRQ handler ----
@@ -1339,16 +992,69 @@ static mut XHCI_DCBAAP: u64 = 0;
 // Transfer completion flag
 static mut XHCI_TRANSFER_DONE: u32 = 0;
 
-// Keyboard-specific state
-static mut XHCI_KB_SLOT: u32 = 0;
-static mut XHCI_KB_DCI: u32 = 0;
-static mut XHCI_KB_INT_RING: u64 = 0;
-static mut XHCI_KB_INT_PHYS: u64 = 0;
-static mut XHCI_KB_INT_ENQ: u32 = 0;
-static mut XHCI_KB_INT_CYCLE: u32 = 1;
-static mut XHCI_KB_HID_BUF: u64 = 0;
-static mut XHCI_KB_HID_PHYS: u64 = 0;
-static mut XHCI_KB_PREV_KEYS: [u8; 6] = [0; 6]; // Previous key state for detecting press/release
+// Keyboard-specific state (supports multiple HID keyboard interfaces/devices)
+const MAX_XHCI_KEYBOARDS: usize = 4;
+
+#[derive(Copy, Clone)]
+struct XhciKbDevice {
+    slot_id: u32,
+    dci: u32,
+    int_ring: u64,
+    int_phys: u64,
+    int_enq: u32,
+    int_cycle: u32,
+    hid_buf: u64,
+    hid_phys: u64,
+    prev_keys: [u8; 6],
+    prev_mods: u8,
+}
+
+impl XhciKbDevice {
+    const fn new() -> Self {
+        XhciKbDevice {
+            slot_id: 0,
+            dci: 0,
+            int_ring: 0,
+            int_phys: 0,
+            int_enq: 0,
+            int_cycle: 1,
+            hid_buf: 0,
+            hid_phys: 0,
+            prev_keys: [0; 6],
+            prev_mods: 0,
+        }
+    }
+}
+
+static mut XHCI_KEYBOARDS: [XhciKbDevice; MAX_XHCI_KEYBOARDS] = [XhciKbDevice::new(); MAX_XHCI_KEYBOARDS];
+
+unsafe fn find_kb_slot_for(slot_id: u32, dci: u32) -> Option<usize> {
+    for k in 0..MAX_XHCI_KEYBOARDS {
+        if XHCI_KEYBOARDS[k].slot_id == slot_id && XHCI_KEYBOARDS[k].dci == dci {
+            return Some(k);
+        }
+    }
+    for k in 0..MAX_XHCI_KEYBOARDS {
+        if XHCI_KEYBOARDS[k].slot_id == 0 {
+            return Some(k);
+        }
+    }
+    None
+}
+
+// Mouse-specific state
+static mut XHCI_MOUSE_SLOT: u32 = 0;
+static mut XHCI_MOUSE_DCI: u32 = 0;
+static mut XHCI_MOUSE_INT_RING: u64 = 0;
+static mut XHCI_MOUSE_INT_PHYS: u64 = 0;
+static mut XHCI_MOUSE_INT_ENQ: u32 = 0;
+static mut XHCI_MOUSE_INT_CYCLE: u32 = 1;
+static mut XHCI_MOUSE_HID_BUF: u64 = 0;
+static mut XHCI_MOUSE_HID_PHYS: u64 = 0;
+static mut XHCI_MOUSE_MAX_PKT: u16 = 8;
+static mut XHCI_MOUSE_PROFILE: HidMouseProfile = HidMouseProfile::empty();
+static XHCI_HOTPLUG_PENDING: AtomicBool = AtomicBool::new(false);
+static XHCI_HOTPLUG_LOCK: AtomicBool = AtomicBool::new(false);
 
 // Mobile MTP device state
 static mut XHCI_MTP_SLOT: u32 = 0;
@@ -1431,6 +1137,9 @@ unsafe fn configure_bt_device(dev_idx: usize, bt_int_addr: u8, bt_int_max_pkt: u
 
     let bulk_out_ep_num = (bt_bulk_out_addr & 0x0F) as u32;
     let bulk_out_dci = bulk_out_ep_num * 2; // OUT direction, DCI = ep_num * 2
+    if int_dci == 0 || bulk_out_dci == 0 || bt_int_max_pkt == 0 || bt_bulk_out_max_pkt == 0 {
+        return false;
+    }
 
     // Determine the highest DCI for the Slot Context
     let max_dci = if int_dci > bulk_out_dci { int_dci } else { bulk_out_dci };
@@ -1438,25 +1147,27 @@ unsafe fn configure_bt_device(dev_idx: usize, bt_int_addr: u8, bt_int_max_pkt: u
     // Step 3: Allocate transfer rings for both endpoints
     let mut int_ring_phys = 0u32;
     let int_ring = crate::heap::kmalloc_ap(4096, &mut int_ring_phys) as *mut u32;
-    core::ptr::write_bytes(int_ring, 0, 1024);
-
     let mut bulk_out_ring_phys = 0u32;
     let bulk_out_ring = crate::heap::kmalloc_ap(4096, &mut bulk_out_ring_phys) as *mut u32;
+    if int_ring.is_null() || int_ring_phys == 0 || bulk_out_ring.is_null() || bulk_out_ring_phys == 0 {
+        return false;
+    }
+    core::ptr::write_bytes(int_ring, 0, 1024);
     core::ptr::write_bytes(bulk_out_ring, 0, 1024);
 
     // Step 4: Build Input Context with both endpoints
     let input_ctx = dev.input_ctx as *mut u32;
-    core::ptr::write_bytes(input_ctx, 0, 1024);
+    core::ptr::write_bytes(input_ctx as *mut u8, 0, 4096);
     // Add Context flags: Slot (bit 0) + both endpoint DCIs
     core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << int_dci) | (1 << bulk_out_dci));
 
     // Slot Context: set Context Entries to max_dci
-    let slot_ctx = input_ctx.add(8);
+    let slot_ctx = input_slot_ctx(input_ctx);
     core::ptr::write_volatile(slot_ctx.add(0), (max_dci << 27) | ((dev.speed & 0xF) << 20));
     core::ptr::write_volatile(slot_ctx.add(1), ((dev.port) & 0xFF) << 16);
 
     // -- Interrupt IN endpoint context --
-    let int_ep_ctx = input_ctx.add(8 + (int_dci as usize) * 8);
+    let int_ep_ctx = input_ep_ctx(input_ctx, int_dci as usize);
     let interval_val: u32 = if dev.speed >= 3 {
         bt_int_interval as u32
     } else {
@@ -1478,7 +1189,7 @@ unsafe fn configure_bt_device(dev_idx: usize, bt_int_addr: u8, bt_int_max_pkt: u
     core::ptr::write_volatile(int_ep_ctx.add(4), 8); // Average TRB Length
 
     // -- Bulk OUT endpoint context --
-    let bulk_out_ep_ctx = input_ctx.add(8 + (bulk_out_dci as usize) * 8);
+    let bulk_out_ep_ctx = input_ep_ctx(input_ctx, bulk_out_dci as usize);
     core::ptr::write_volatile(bulk_out_ep_ctx.add(0), 0); // No interval for Bulk
     core::ptr::write_volatile(bulk_out_ep_ctx.add(1),
         (3 << 1) | // CErr = 3
@@ -1502,7 +1213,24 @@ unsafe fn configure_bt_device(dev_idx: usize, bt_int_addr: u8, bt_int_max_pkt: u
         wait_ticks(1);
     }
 
-    if core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) != 255 {
+    let bt_slot_done = core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID);
+    if bt_slot_done > 0 && bt_slot_done != 255 {
+        if core::ptr::read_volatile(&raw const XHCI_BT_EVT_DMA_BUF) == 0 {
+            let mut dma_phys = 0u32;
+            let dma_buf = crate::heap::kmalloc_ap(512, &mut dma_phys) as *mut u8;
+            if dma_buf.is_null() || dma_phys == 0 { return false; }
+            core::ptr::write_bytes(dma_buf, 0, 512);
+            core::ptr::write_volatile(&raw mut XHCI_BT_EVT_DMA_BUF, dma_buf as u64);
+            core::ptr::write_volatile(&raw mut XHCI_BT_EVT_DMA_PHYS, dma_phys as u64);
+        }
+        if core::ptr::read_volatile(&raw const XHCI_BT_CMD_DMA_BUF) == 0 {
+            let mut dma_phys = 0u32;
+            let dma_buf = crate::heap::kmalloc_ap(512, &mut dma_phys) as *mut u8;
+            if dma_buf.is_null() || dma_phys == 0 { return false; }
+            core::ptr::write_bytes(dma_buf, 0, 512);
+            core::ptr::write_volatile(&raw mut XHCI_BT_CMD_DMA_BUF, dma_buf as u64);
+            core::ptr::write_volatile(&raw mut XHCI_BT_CMD_DMA_PHYS, dma_phys as u64);
+        }
         print_serial(b"RUST xHCI: Bluetooth Configure Endpoint SUCCESS!\n\0".as_ptr());
         core::ptr::write_volatile(&raw mut XHCI_BT_SLOT, slot_id);
 
@@ -1520,21 +1248,6 @@ unsafe fn configure_bt_device(dev_idx: usize, bt_int_addr: u8, bt_int_max_pkt: u
         core::ptr::write_volatile(&raw mut XHCI_BT_BULK_OUT_PHYS, bulk_out_ring_phys as u64);
         core::ptr::write_volatile(&raw mut XHCI_BT_BULK_OUT_ENQ, 0);
         core::ptr::write_volatile(&raw mut XHCI_BT_BULK_OUT_CYCLE, 1);
-
-        if core::ptr::read_volatile(&raw const XHCI_BT_EVT_DMA_BUF) == 0 {
-            let mut dma_phys = 0u32;
-            let dma_buf = crate::heap::kmalloc_ap(512, &mut dma_phys) as *mut u8;
-            core::ptr::write_bytes(dma_buf, 0, 512);
-            core::ptr::write_volatile(&raw mut XHCI_BT_EVT_DMA_BUF, dma_buf as u64);
-            core::ptr::write_volatile(&raw mut XHCI_BT_EVT_DMA_PHYS, dma_phys as u64);
-        }
-        if core::ptr::read_volatile(&raw const XHCI_BT_CMD_DMA_BUF) == 0 {
-            let mut dma_phys = 0u32;
-            let dma_buf = crate::heap::kmalloc_ap(512, &mut dma_phys) as *mut u8;
-            core::ptr::write_bytes(dma_buf, 0, 512);
-            core::ptr::write_volatile(&raw mut XHCI_BT_CMD_DMA_BUF, dma_buf as u64);
-            core::ptr::write_volatile(&raw mut XHCI_BT_CMD_DMA_PHYS, dma_phys as u64);
-        }
 
         queue_bt_event_transfer();
         dev.configured = true;
@@ -1566,6 +1279,7 @@ unsafe fn queue_bt_event_transfer() {
     core::ptr::write_volatile(trb.add(1), (buf >> 32) as u32);
     core::ptr::write_volatile(trb.add(2), req_len);
     let dword3 = (1 << 10) | (1 << 5) | (1 << 2) | cycle; // Normal TRB, IOC, ISP, Cycle
+    dma_wmb();
     core::ptr::write_volatile(trb.add(3), dword3);
 
     let mut next = idx + 1;
@@ -1575,6 +1289,7 @@ unsafe fn queue_bt_event_transfer() {
         core::ptr::write_volatile(link.add(0), phys as u32);
         core::ptr::write_volatile(link.add(1), (phys >> 32) as u32);
         core::ptr::write_volatile(link.add(2), 0);
+        dma_wmb();
         core::ptr::write_volatile(link.add(3), (6 << 10) | (1 << 1) | cycle);
         next = 0;
         core::ptr::write_volatile(&raw mut XHCI_BT_INT_IN_CYCLE, cycle ^ 1);
@@ -1597,6 +1312,9 @@ unsafe fn xhci_bt_enqueue_event(len: u32) {
 }
 
 pub unsafe fn xhci_bt_poll_event(buf: *mut u8, max_len: u32) -> i32 {
+    if buf.is_null() || max_len == 0 {
+        return -1;
+    }
     let available = if XHCI_BT_FIFO_HEAD >= XHCI_BT_FIFO_TAIL {
         XHCI_BT_FIFO_HEAD - XHCI_BT_FIFO_TAIL
     } else {
@@ -1633,6 +1351,9 @@ pub unsafe fn xhci_bt_poll_event(buf: *mut u8, max_len: u32) -> i32 {
 }
 
 pub unsafe fn xhci_bt_send_cmd(opcode: u16, params: *const u8, param_len: u8) -> i32 {
+    if param_len > 0 && params.is_null() {
+        return -1;
+    }
     let slot_id = core::ptr::read_volatile(&raw const XHCI_BT_SLOT);
     let cmd_buf_ptr = core::ptr::read_volatile(&raw const XHCI_BT_CMD_DMA_BUF);
     let cmd_phys = core::ptr::read_volatile(&raw const XHCI_BT_CMD_DMA_PHYS);
@@ -1640,14 +1361,14 @@ pub unsafe fn xhci_bt_send_cmd(opcode: u16, params: *const u8, param_len: u8) ->
         return -1;
     }
 
-    let mut dev_idx = 4usize;
-    for i in 0..4 {
+    let mut dev_idx = MAX_XHCI_DEVICES;
+    for i in 0..MAX_XHCI_DEVICES {
         if XHCI_DEVICES[i].slot_id == slot_id {
             dev_idx = i;
             break;
         }
     }
-    if dev_idx >= 4 {
+    if dev_idx >= MAX_XHCI_DEVICES {
         return -1;
     }
     let dev = &mut XHCI_DEVICES[dev_idx];
@@ -1753,14 +1474,13 @@ pub unsafe extern "C" fn rust_xhci_rescan() -> u32 {
     print_serial(format_num(connected_mask as usize, &mut buf).as_ptr());
     print_serial(b"\n\0".as_ptr());
 
-    // Enumerate new ports (skip ports that already have devices)
+    // Enumerate new ports (skip ports that already have devices or were already probed)
     let mut found_new = 0u32;
     let mut p = 1u32;
     while p <= XHCI_MAX_PORTS && p <= 32 {
         if connected_mask & (1 << (p - 1)) != 0 {
-            // Check if this port already has an active, configured device
             let mut already_known = false;
-            for i in 0..XHCI_NUM_DEVICES as usize {
+            for i in 0..MAX_XHCI_DEVICES {
                 if XHCI_DEVICES[i].port == p && XHCI_DEVICES[i].slot_id != 0 {
                     already_known = true;
                     break;
@@ -1770,7 +1490,7 @@ pub unsafe extern "C" fn rust_xhci_rescan() -> u32 {
                 print_serial(b"RUST xHCI rescan: New device on port \0".as_ptr());
                 print_serial(format_num(p as usize, &mut buf).as_ptr());
                 print_serial(b"\n\0".as_ptr());
-                if try_enumerate_port(p) {
+                if try_enumerate_port_opts(p, false) {
                     found_new += 1;
                 }
             }
@@ -1783,30 +1503,47 @@ pub unsafe extern "C" fn rust_xhci_rescan() -> u32 {
         return 0;
     }
 
-    // Phase 4 for new devices: identify and configure MTP
+    // Phase 4 for new devices: identify and configure MTP (or HID/BT if newly found)
     for i in 0..XHCI_NUM_DEVICES as usize {
-        if configure_mtp_device(i) {
-            return 1;
+        if XHCI_DEVICES[i].slot_id != 0 && !XHCI_DEVICES[i].configured {
+            let outcome = configure_usb_device(i, true, false);
+            if outcome == ConfigOutcome::Mtp {
+                return 1;
+            }
+            if outcome == ConfigOutcome::Unsupported {
+                let slot = XHCI_DEVICES[i].slot_id;
+                disable_slot(slot);
+                XHCI_DEVICES[i].slot_id = 0;
+                XHCI_DEVICES[i].port = 0;
+            }
         }
     }
     0
 }
 
-/// Helper to identify and configure an MTP mobile phone on an enumerated device
-unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ConfigOutcome {
+    Unsupported,
+    Hid,
+    Mtp,
+    Bt,
+}
+
+/// Helper to identify and configure USB Keyboard, Mouse, MTP, or Bluetooth endpoints on an enumerated device.
+unsafe fn configure_usb_device(dev_idx: usize, allow_mtp_vendor: bool, emit_bootlog: bool) -> ConfigOutcome {
     let mut buf = [0u8; 16];
     let dev = &mut XHCI_DEVICES[dev_idx];
     let slot_id = dev.slot_id;
     if slot_id == 0 || dev.configured {
-        return false;
-    }
-    if core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) != 0 {
-        return false;
+        return ConfigOutcome::Unsupported;
     }
 
     // Get Device Descriptor (18 bytes)
     let mut desc_phys = 0u32;
     let desc_buf = crate::heap::kmalloc_ap(64, &mut desc_phys) as *mut u8;
+    if desc_buf.is_null() || desc_phys == 0 {
+        return ConfigOutcome::Unsupported;
+    }
     core::ptr::write_bytes(desc_buf, 0, 64);
 
     let setup_lo: u32 = 0x80 | (6 << 8) | (0x0100 << 16);
@@ -1818,23 +1555,35 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
     core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
     ring_doorbell(slot_id, 1);
     let t0 = now_ticks();
+    let tsc0 = rdtsc();
     while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-        if ticks_elapsed_since(t0) >= TICKS_1S { break; }
+        if ticks_elapsed_since(t0) >= TICKS_1S || tsc_ms_elapsed(tsc0) >= 1500 {
+            print_serial(b"RUST xHCI: Timeout waiting for GET_DESCRIPTOR\n\0".as_ptr());
+            break;
+        }
         rust_xhci_handle_irq(core::ptr::null());
         wait_ticks(1);
     }
 
-    if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-        print_serial(b"RUST xHCI: GET_DESCRIPTOR (device) timed out\n\0".as_ptr());
-        return false;
+    if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) != 1 {
+        return ConfigOutcome::Unsupported;
     }
 
+    let dev_class = core::ptr::read_volatile(desc_buf.add(4));
+    let dev_subclass = core::ptr::read_volatile(desc_buf.add(5));
+    let dev_protocol = core::ptr::read_volatile(desc_buf.add(6));
     let vid = (core::ptr::read_volatile(desc_buf.add(9)) as u16) << 8 |
                core::ptr::read_volatile(desc_buf.add(8)) as u16;
     let pid = (core::ptr::read_volatile(desc_buf.add(11)) as u16) << 8 |
                core::ptr::read_volatile(desc_buf.add(10)) as u16;
 
-    print_serial(b"RUST xHCI: Dev VID=\0".as_ptr());
+    print_serial(b"RUST xHCI: Device Class: \0".as_ptr());
+    print_serial(format_num(dev_class as usize, &mut buf).as_ptr());
+    print_serial(b" SubClass: \0".as_ptr());
+    print_serial(format_num(dev_subclass as usize, &mut buf).as_ptr());
+    print_serial(b" Protocol: \0".as_ptr());
+    print_serial(format_num(dev_protocol as usize, &mut buf).as_ptr());
+    print_serial(b" VID=\0".as_ptr());
     print_serial(format_hex(vid as u32, &mut buf).as_ptr());
     print_serial(b" PID=\0".as_ptr());
     print_serial(format_hex(pid as u32, &mut buf).as_ptr());
@@ -1843,6 +1592,9 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
     // Get Configuration Descriptor (first pass: 64 bytes)
     let mut cfg_buf_phys = 0u32;
     let cfg_buf = crate::heap::kmalloc_ap(512, &mut cfg_buf_phys) as *mut u8;
+    if cfg_buf.is_null() || cfg_buf_phys == 0 {
+        return ConfigOutcome::Unsupported;
+    }
     core::ptr::write_bytes(cfg_buf, 0, 512);
 
     let setup_lo2: u32 = 0x80 | (6 << 8) | (0x0200 << 16);
@@ -1854,15 +1606,18 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
     core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
     ring_doorbell(slot_id, 1);
     let t1 = now_ticks();
+    let tsc1 = rdtsc();
     while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-        if ticks_elapsed_since(t1) >= TICKS_1S { break; }
+        if ticks_elapsed_since(t1) >= TICKS_1S || tsc_ms_elapsed(tsc1) >= 1500 {
+            print_serial(b"RUST xHCI: GET_DESCRIPTOR (cfg) timed out\n\0".as_ptr());
+            break;
+        }
         rust_xhci_handle_irq(core::ptr::null());
         wait_ticks(1);
     }
 
-    if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-        print_serial(b"RUST xHCI: GET_DESCRIPTOR (cfg) timed out\n\0".as_ptr());
-        return false;
+    if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) != 1 {
+        return ConfigOutcome::Unsupported;
     }
 
     let total_len = ((core::ptr::read_volatile(cfg_buf.add(3)) as u16) << 8
@@ -1870,29 +1625,52 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
     let mut parse_buf = cfg_buf;
     let mut parse_len = if total_len < 64 { total_len } else { 64 };
 
-    if total_len > 64 && total_len <= 512 {
-        let setup_lo_full: u32 = 0x80 | (6 << 8) | (0x0200 << 16);
-        let setup_hi_full: u32 = (total_len as u32) << 16;
-        push_ep0_trb(dev, setup_lo_full, setup_hi_full, 8, (2 << 10) | (3 << 16) | (1 << 6));
-        push_ep0_trb(dev, cfg_buf_phys, (cfg_buf_phys as u64 >> 32) as u32, total_len as u32, (3 << 10) | (1 << 16) | (1 << 5));
-        push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 5));
+    if total_len > 64 && total_len <= 4096 {
+        let mut full_buf_phys = 0u32;
+        let full_buf = crate::heap::kmalloc_ap(4096, &mut full_buf_phys) as *mut u8;
+        if !full_buf.is_null() && full_buf_phys != 0 {
+            core::ptr::write_bytes(full_buf, 0, 4096);
+            let setup_lo_full: u32 = 0x80 | (6 << 8) | (0x0200 << 16);
+            let setup_hi_full: u32 = (total_len as u32) << 16;
+            push_ep0_trb(dev, setup_lo_full, setup_hi_full, 8, (2 << 10) | (3 << 16) | (1 << 6));
+            push_ep0_trb(dev, full_buf_phys, (full_buf_phys as u64 >> 32) as u32, total_len as u32, (3 << 10) | (1 << 16) | (1 << 5));
+            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 5));
 
-        core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
-        ring_doorbell(slot_id, 1);
-        let t_full = now_ticks();
-        while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-            if ticks_elapsed_since(t_full) >= TICKS_1S { break; }
-            rust_xhci_handle_irq(core::ptr::null());
-            wait_ticks(1);
-        }
-        if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) != 0 {
-            parse_len = total_len;
+            core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+            ring_doorbell(slot_id, 1);
+            let t_full = now_ticks();
+            let tsc_full = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+                if ticks_elapsed_since(t_full) >= TICKS_1S || tsc_ms_elapsed(tsc_full) >= 1500 { break; }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
+            if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 1 {
+                parse_buf = full_buf;
+                parse_len = total_len;
+                print_serial(b"RUST xHCI: Full config descriptor fetched\n\0".as_ptr());
+            }
         }
     }
 
-    // Parse config descriptor for MTP interface
     let mut offset = 0usize;
-    let mut is_mtp = false;
+    let mut cur_is_keyboard = false;
+    let mut found_ep = false;
+    let mut ep_addr: u8 = 0;
+    let mut ep_interval: u8 = 0;
+    let mut ep_max_packet: u16 = 0;
+    let mut kb_iface_num: u8 = 0;
+
+    let mut cur_is_mouse = false;
+    let mut found_mouse_ep = false;
+    let mut mouse_ep_addr: u8 = 0;
+    let mut mouse_ep_interval: u8 = 0;
+    let mut mouse_ep_max_packet: u16 = 0;
+    let mut mouse_iface_num: u8 = 0;
+    let mut mouse_rdesc_len: u16 = 0;
+    let mut mouse_is_boot: bool = false;
+
+    let mut cur_is_mtp = false;
     let mut found_mtp_in = false;
     let mut found_mtp_out = false;
     let mut mtp_in_addr: u8 = 0;
@@ -1900,50 +1678,153 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
     let mut mtp_in_max_pkt: u16 = 512;
     let mut mtp_out_max_pkt: u16 = 512;
 
+    let mut cur_is_bt = false;
+    let mut found_bt_int = false;
+    let mut bt_int_addr: u8 = 0;
+    let mut bt_int_max_pkt: u16 = 64;
+    let mut bt_int_interval: u8 = 1;
+    let mut found_bt_bulk_out = false;
+    let mut bt_bulk_out_addr: u8 = 0;
+    let mut bt_bulk_out_max_pkt: u16 = 64;
+
     while offset + 1 < parse_len {
         let desc_len = core::ptr::read_volatile(parse_buf.add(offset)) as usize;
+        if desc_len < 2 || offset + desc_len > parse_len { break; }
         let desc_type = core::ptr::read_volatile(parse_buf.add(offset + 1));
-        if desc_len == 0 { break; }
 
+        // Interface Descriptor (type 4)
         if desc_type == 4 && desc_len >= 9 {
             let iface_class = core::ptr::read_volatile(parse_buf.add(offset + 5));
             let iface_subclass = core::ptr::read_volatile(parse_buf.add(offset + 6));
             let iface_protocol = core::ptr::read_volatile(parse_buf.add(offset + 7));
 
-            print_serial(b"RUST xHCI: Iface Class=\0".as_ptr());
+            print_serial(b"RUST xHCI: Interface Class: \0".as_ptr());
             print_serial(format_num(iface_class as usize, &mut buf).as_ptr());
-            print_serial(b" Sub=\0".as_ptr());
+            print_serial(b" Sub: \0".as_ptr());
             print_serial(format_num(iface_subclass as usize, &mut buf).as_ptr());
-            print_serial(b" Proto=\0".as_ptr());
+            print_serial(b" Proto: \0".as_ptr());
             print_serial(format_num(iface_protocol as usize, &mut buf).as_ptr());
             print_serial(b"\n\0".as_ptr());
 
-            is_mtp = (iface_class == 6 && iface_subclass == 1 && iface_protocol == 1)
-                  || (iface_class == 6 && iface_subclass == 1 && iface_protocol == 0)
-                  || (iface_class == 0xFF && iface_subclass == 0xFF)
-                  || (iface_class == 0xEF && iface_subclass == 0x02 && iface_protocol == 0x01);
-            if is_mtp {
-                print_serial(b"RUST xHCI: *** MTP INTERFACE FOUND! ***\n\0".as_ptr());
+            // New interface boundary: endpoint descriptors below belong to this interface only.
+            cur_is_keyboard = iface_class == 3 && iface_subclass == 1 && iface_protocol == 1;
+            if cur_is_keyboard && !found_ep {
+                kb_iface_num = core::ptr::read_volatile(parse_buf.add(offset + 2));
+                set_xhci_stage_at_least(4);
+                print_serial(b"RUST xHCI: *** KEYBOARD FOUND! ***\n\0".as_ptr());
+                if emit_bootlog {
+                    set_xhci_debug_msg(b"xHCI: Keyboard interface found!\0".as_ptr());
+                }
+            }
+
+            // On a composite keyboard+consumer device, don't misclassify Consumer Control (3/0/0) as a mouse.
+            cur_is_mouse = iface_class == 3 && !cur_is_keyboard
+                && (iface_protocol == 2 || (!found_ep && (iface_protocol == 0 || iface_subclass == 1 || iface_subclass == 0)));
+            if cur_is_mouse && !found_mouse_ep {
+                mouse_iface_num = core::ptr::read_volatile(parse_buf.add(offset + 2));
+                mouse_is_boot = iface_subclass == 1 && iface_protocol == 2;
+                print_serial(b"RUST xHCI: *** MOUSE / TRACKPAD FOUND! ***\n\0".as_ptr());
+                if emit_bootlog {
+                    set_xhci_debug_msg(b"xHCI: Mouse interface found!\0".as_ptr());
+                }
+            }
+
+            cur_is_mtp = (iface_class == 6 && iface_subclass == 1 && iface_protocol == 1)
+                      || (iface_class == 6 && iface_subclass == 1 && iface_protocol == 0)
+                      || (allow_mtp_vendor && ((iface_class == 0xFF && iface_subclass == 0xFF)
+                                            || (iface_class == 0xEF && iface_subclass == 0x02 && iface_protocol == 0x01)));
+            if cur_is_mtp && !(found_mtp_in && found_mtp_out) {
+                print_serial(b"RUST xHCI: *** MOBILE PHONE / MTP INTERFACE FOUND! ***\n\0".as_ptr());
+                if emit_bootlog {
+                    set_xhci_debug_msg(b"xHCI: Mobile MTP interface found!\0".as_ptr());
+                }
+            }
+
+            cur_is_bt = iface_class == 0xE0;
+            if cur_is_bt && !found_bt_int {
+                print_serial(b"RUST xHCI: *** BLUETOOTH CONTROLLER FOUND! ***\n\0".as_ptr());
+                if emit_bootlog {
+                    set_xhci_debug_msg(b"xHCI: Bluetooth Wireless controller found!\0".as_ptr());
+                }
             }
         }
 
-        if desc_type == 5 && desc_len >= 7 && is_mtp {
+        // HID Class Descriptor (type 0x21)
+        if desc_type == 0x21 && desc_len >= 9 && cur_is_mouse && !found_mouse_ep {
+            let sub_type = core::ptr::read_volatile(parse_buf.add(offset + 6));
+            if sub_type == 0x22 {
+                let rlen = (core::ptr::read_volatile(parse_buf.add(offset + 8)) as u16) << 8
+                         | (core::ptr::read_volatile(parse_buf.add(offset + 7)) as u16);
+                if rlen > 0 && rlen <= 2048 {
+                    mouse_rdesc_len = rlen;
+                }
+            }
+        }
+
+        // Endpoint Descriptor (type 5)
+        if desc_type == 5 && desc_len >= 7 {
             let cur_ep_addr = core::ptr::read_volatile(parse_buf.add(offset + 2));
             let cur_ep_attribs = core::ptr::read_volatile(parse_buf.add(offset + 3));
             let cur_ep_max_pkt = (core::ptr::read_volatile(parse_buf.add(offset + 5)) as u16) << 8
                                | (core::ptr::read_volatile(parse_buf.add(offset + 4)) as u16);
+            let cur_ep_interval = core::ptr::read_volatile(parse_buf.add(offset + 6));
 
-            if (cur_ep_attribs & 0x03) == 0x02 {
+            print_serial(b"RUST xHCI:   EP addr=0x\0".as_ptr());
+            print_serial(format_hex(cur_ep_addr as u32, &mut buf).as_ptr());
+            print_serial(b" attr=0x\0".as_ptr());
+            print_serial(format_hex(cur_ep_attribs as u32, &mut buf).as_ptr());
+            print_serial(b" maxpkt=\0".as_ptr());
+            print_serial(format_num(cur_ep_max_pkt as usize, &mut buf).as_ptr());
+            print_serial(b"\n\0".as_ptr());
+
+            if cur_is_keyboard && !found_ep {
+                if (cur_ep_attribs & 0x03) == 0x03 && (cur_ep_addr & 0x80) != 0 {
+                    ep_addr = cur_ep_addr;
+                    ep_max_packet = cur_ep_max_pkt;
+                    ep_interval = cur_ep_interval;
+                    found_ep = true;
+                    print_serial(b"RUST xHCI: Found Keyboard Interrupt Endpoint\n\0".as_ptr());
+                }
+            }
+
+            if cur_is_mouse && !found_mouse_ep {
+                if (cur_ep_attribs & 0x03) == 0x03 && (cur_ep_addr & 0x80) != 0 {
+                    mouse_ep_addr = cur_ep_addr;
+                    mouse_ep_max_packet = cur_ep_max_pkt;
+                    mouse_ep_interval = cur_ep_interval;
+                    found_mouse_ep = true;
+                    print_serial(b"RUST xHCI: Found Mouse/Trackpad Interrupt Endpoint\n\0".as_ptr());
+                }
+            }
+
+            if cur_is_bt {
+                if (cur_ep_attribs & 0x03) == 0x03 && (cur_ep_addr & 0x80) != 0 && !found_bt_int {
+                    bt_int_addr = cur_ep_addr;
+                    bt_int_max_pkt = cur_ep_max_pkt;
+                    bt_int_interval = cur_ep_interval;
+                    found_bt_int = true;
+                    print_serial(b"RUST xHCI: Found Bluetooth Interrupt IN Endpoint\n\0".as_ptr());
+                } else if (cur_ep_attribs & 0x03) == 0x02 && (cur_ep_addr & 0x80) == 0 && !found_bt_bulk_out {
+                    bt_bulk_out_addr = cur_ep_addr;
+                    bt_bulk_out_max_pkt = cur_ep_max_pkt;
+                    found_bt_bulk_out = true;
+                    print_serial(b"RUST xHCI: Found Bluetooth Bulk OUT Endpoint\n\0".as_ptr());
+                }
+            }
+
+            if cur_is_mtp && (cur_ep_attribs & 0x03) == 0x02 {
                 if (cur_ep_addr & 0x80) != 0 {
-                    mtp_in_addr = cur_ep_addr;
-                    mtp_in_max_pkt = cur_ep_max_pkt;
-                    found_mtp_in = true;
-                    print_serial(b"RUST xHCI: Found MTP Bulk IN\n\0".as_ptr());
-                } else {
+                    if !found_mtp_in {
+                        mtp_in_addr = cur_ep_addr;
+                        mtp_in_max_pkt = cur_ep_max_pkt;
+                        found_mtp_in = true;
+                        print_serial(b"RUST xHCI: Found MTP Bulk IN Endpoint\n\0".as_ptr());
+                    }
+                } else if !found_mtp_out {
                     mtp_out_addr = cur_ep_addr;
                     mtp_out_max_pkt = cur_ep_max_pkt;
                     found_mtp_out = true;
-                    print_serial(b"RUST xHCI: Found MTP Bulk OUT\n\0".as_ptr());
+                    print_serial(b"RUST xHCI: Found MTP Bulk OUT Endpoint\n\0".as_ptr());
                 }
             }
         }
@@ -1951,20 +1832,309 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
         offset += desc_len;
     }
 
-    if found_mtp_in && found_mtp_out {
-        print_serial(b"RUST xHCI: Configuring MTP endpoints...\n\0".as_ptr());
+    let mut outcome = ConfigOutcome::Unsupported;
+    let mut kb_dci: u32 = 0;
 
-        // SET_CONFIGURATION
-        let setup_cfg: u32 = 0x00 | (9 << 8) | (1 << 16);
-        push_ep0_trb(dev, setup_cfg, 0, 8, (2 << 10) | (0 << 16) | (1 << 6));
+    if found_ep && find_kb_slot_for(slot_id, ((ep_addr & 0x0F) as u32) * 2 + (((ep_addr >> 7) & 1) as u32)).is_some() {
+        // Step 1: SET_CONFIGURATION (1)
+        let setup_lo3: u32 = 0x00 | (9 << 8) | (1 << 16);
+        push_ep0_trb(dev, setup_lo3, 0, 8, (2 << 10) | (0 << 16) | (1 << 6));
         push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
         core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
         ring_doorbell(slot_id, 1);
-        let tc = now_ticks();
+        let t_setcfg = now_ticks();
+        let tsc_setcfg = rdtsc();
         while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
-            if ticks_elapsed_since(tc) >= TICKS_1S { break; }
+            if ticks_elapsed_since(t_setcfg) >= TICKS_1S || tsc_ms_elapsed(tsc_setcfg) >= 300 { break; }
             rust_xhci_handle_irq(core::ptr::null());
             wait_ticks(1);
+        }
+        print_serial(b"RUST xHCI: SET_CONFIGURATION done\n\0".as_ptr());
+
+        // Step 2: SET_PROTOCOL (Boot Protocol = 0)
+        let setup_lo4: u32 = 0x21 | (0x0B << 8) | (0 << 16);
+        let setup_hi4: u32 = kb_iface_num as u32;
+        push_ep0_trb(dev, setup_lo4, setup_hi4, 8, (2 << 10) | (0 << 16) | (1 << 6));
+        push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
+        core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+        ring_doorbell(slot_id, 1);
+        let t_setproto = now_ticks();
+        let tsc_setproto = rdtsc();
+        while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+            if ticks_elapsed_since(t_setproto) >= TICKS_1S || tsc_ms_elapsed(tsc_setproto) >= 300 { break; }
+            rust_xhci_handle_irq(core::ptr::null());
+            wait_ticks(1);
+        }
+        print_serial(b"RUST xHCI: SET_PROTOCOL (Boot) done\n\0".as_ptr());
+
+        // Step 2b: SET_IDLE(0)
+        let setup_lo5: u32 = 0x21 | (0x0A << 8) | (0 << 16);
+        let setup_hi5: u32 = kb_iface_num as u32;
+        push_ep0_trb(dev, setup_lo5, setup_hi5, 8, (2 << 10) | (0 << 16) | (1 << 6));
+        push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
+        core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+        ring_doorbell(slot_id, 1);
+        let t_setidle = now_ticks();
+        let tsc_setidle = rdtsc();
+        while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+            if ticks_elapsed_since(t_setidle) >= TICKS_1S || tsc_ms_elapsed(tsc_setidle) >= 300 { break; }
+            rust_xhci_handle_irq(core::ptr::null());
+            wait_ticks(1);
+        }
+        print_serial(b"RUST xHCI: SET_IDLE(0) done\n\0".as_ptr());
+
+        // Step 3: Configure Endpoint
+        let ep_num = ep_addr & 0x0F;
+        let ep_dir = (ep_addr >> 7) & 1;
+        let dci = (ep_num as u32) * 2 + (ep_dir as u32);
+        let mut int_ring_phys = 0u32;
+        let int_ring = crate::heap::kmalloc_ap(4096, &mut int_ring_phys) as *mut u32;
+        if !int_ring.is_null() && int_ring_phys != 0 && dci > 1 {
+            core::ptr::write_bytes(int_ring, 0, 1024);
+            let input_ctx = dev.input_ctx as *mut u32;
+            core::ptr::write_bytes(input_ctx as *mut u8, 0, 4096);
+            core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << dci));
+
+            let slot_ctx = input_slot_ctx(input_ctx);
+            core::ptr::write_volatile(slot_ctx.add(0), (dci << 27) | ((dev.speed & 0xF) << 20));
+            core::ptr::write_volatile(slot_ctx.add(1), (dev.port & 0xFF) << 16);
+
+            let ep_ctx = input_ep_ctx(input_ctx, dci as usize);
+            let interval_val: u32 = if dev.speed >= 3 {
+                ep_interval as u32
+            } else {
+                let mut e: u32 = 0;
+                while e < 10 && (1u32 << e) < ep_interval as u32 {
+                    e += 1;
+                }
+                e + 3
+            };
+            core::ptr::write_volatile(ep_ctx.add(0), interval_val << 16);
+            core::ptr::write_volatile(ep_ctx.add(1), (3 << 1) | (7 << 3) | ((ep_max_packet as u32 & 0x7FF) << 16));
+            let int_ring_ptr = int_ring_phys as u64;
+            core::ptr::write_volatile(ep_ctx.add(2), (int_ring_ptr as u32) | 1);
+            core::ptr::write_volatile(ep_ctx.add(3), (int_ring_ptr >> 32) as u32);
+            core::ptr::write_volatile(ep_ctx.add(4), 8);
+
+            print_serial(b"RUST xHCI: Sending Configure Endpoint Command...\n\0".as_ptr());
+            core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
+            push_command_trb(dev.input_ctx_phys as u32, (dev.input_ctx_phys as u64 >> 32) as u32, 0,
+                             (12 << 10) | (slot_id << 24));
+
+            let t_cfgep = now_ticks();
+            let tsc_cfgep = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
+                if ticks_elapsed_since(t_cfgep) >= TICKS_1S || tsc_ms_elapsed(tsc_cfgep) >= 300 {
+                    print_serial(b"RUST xHCI: Timeout Configure Endpoint\n\0".as_ptr());
+                    break;
+                }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
+
+            let kb_slot_done = core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID);
+            if kb_slot_done > 0 && kb_slot_done != 255 {
+                if let Some(kb_idx) = find_kb_slot_for(slot_id, dci) {
+                    let mut hid_buf_phys = 0u32;
+                    let hid_buf = crate::heap::kmalloc_ap(64, &mut hid_buf_phys) as *mut u8;
+                    if !hid_buf.is_null() && hid_buf_phys != 0 {
+                        core::ptr::write_bytes(hid_buf, 0, 64);
+                        print_serial(b"RUST xHCI: Configure Endpoint SUCCESS!\n\0".as_ptr());
+                        XHCI_KEYBOARDS[kb_idx].slot_id = slot_id;
+                        XHCI_KEYBOARDS[kb_idx].dci = dci;
+                        XHCI_KEYBOARDS[kb_idx].int_ring = int_ring as u64;
+                        XHCI_KEYBOARDS[kb_idx].int_phys = int_ring_phys as u64;
+                        XHCI_KEYBOARDS[kb_idx].int_enq = 0;
+                        XHCI_KEYBOARDS[kb_idx].int_cycle = 1;
+                        XHCI_KEYBOARDS[kb_idx].hid_buf = hid_buf as u64;
+                        XHCI_KEYBOARDS[kb_idx].hid_phys = hid_buf_phys as u64;
+                        XHCI_KEYBOARDS[kb_idx].prev_keys = [0; 6];
+                        XHCI_KEYBOARDS[kb_idx].prev_mods = 0;
+                        queue_keyboard_transfer(kb_idx);
+                        kb_dci = dci;
+                        set_xhci_stage_at_least(5);
+                        dev.configured = true;
+                        outcome = ConfigOutcome::Hid;
+                        print_serial(b"RUST xHCI: Keyboard HID polling ACTIVE!\n\0".as_ptr());
+                        if emit_bootlog {
+                            set_xhci_debug_msg(b"xHCI: Keyboard polling ACTIVE!\0".as_ptr());
+                        }
+                    }
+                }
+            } else {
+                print_serial(b"RUST xHCI: Configure Endpoint FAILED\n\0".as_ptr());
+                if emit_bootlog {
+                    set_xhci_debug_msg(b"xHCI: Configure Endpoint FAILED!\0".as_ptr());
+                }
+            }
+        }
+    }
+
+    if found_mouse_ep && core::ptr::read_volatile(&raw const XHCI_MOUSE_SLOT) == 0 {
+        if !dev.configured {
+            let setup_lo3: u32 = 0x00 | (9 << 8) | (1 << 16);
+            push_ep0_trb(dev, setup_lo3, 0, 8, (2 << 10) | (0 << 16) | (1 << 6));
+            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
+            core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+            ring_doorbell(slot_id, 1);
+            let t_setcfg = now_ticks();
+            let tsc_setcfg = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+                if ticks_elapsed_since(t_setcfg) >= TICKS_1S || tsc_ms_elapsed(tsc_setcfg) >= 300 { break; }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
+            print_serial(b"RUST xHCI: Mouse SET_CONFIGURATION done\n\0".as_ptr());
+        }
+
+        // Send SET_IDLE(0) first (like Linux usbhid_parse)
+        let setup_lo5: u32 = 0x21 | (0x0A << 8) | (0 << 16);
+        let setup_hi5: u32 = mouse_iface_num as u32;
+        push_ep0_trb(dev, setup_lo5, setup_hi5, 8, (2 << 10) | (0 << 16) | (1 << 6));
+        push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
+        core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+        ring_doorbell(slot_id, 1);
+        let t_setidle = now_ticks();
+        let tsc_setidle = rdtsc();
+        while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+            if ticks_elapsed_since(t_setidle) >= TICKS_1S || tsc_ms_elapsed(tsc_setidle) >= 300 { break; }
+            rust_xhci_handle_irq(core::ptr::null());
+            wait_ticks(1);
+        }
+
+        // Fetch and parse HID Report Descriptor (0x22) for universal 3rd-party mouse decoding
+        let mut parsed_profile = HidMouseProfile::empty();
+        let req_rdesc_len = if mouse_rdesc_len > 0 { mouse_rdesc_len } else { 128 };
+        let mut rdesc_phys = 0u32;
+        let rdesc_buf = crate::heap::kmalloc_ap(2048, &mut rdesc_phys) as *mut u8;
+        if !rdesc_buf.is_null() && rdesc_phys != 0 {
+            core::ptr::write_bytes(rdesc_buf, 0, 2048);
+            let setup_lo_rd: u32 = 0x81 | (6 << 8) | (0x2200 << 16);
+            let setup_hi_rd: u32 = (mouse_iface_num as u32) | ((req_rdesc_len as u32) << 16);
+            push_ep0_trb(dev, setup_lo_rd, setup_hi_rd, 8, (2 << 10) | (3 << 16) | (1 << 6));
+            push_ep0_trb(dev, rdesc_phys, (rdesc_phys as u64 >> 32) as u32, req_rdesc_len as u32, (3 << 10) | (1 << 16) | (1 << 5));
+            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 5));
+            core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+            ring_doorbell(slot_id, 1);
+            let t_rd = now_ticks();
+            let tsc_rd = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+                if ticks_elapsed_since(t_rd) >= TICKS_1S || tsc_ms_elapsed(tsc_rd) >= 400 { break; }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
+            if core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 1 {
+                let slice = core::slice::from_raw_parts(rdesc_buf, req_rdesc_len as usize);
+                parsed_profile = parse_mouse_report_descriptor(slice);
+                if parsed_profile.valid {
+                    print_serial(b"RUST xHCI: Parsed HID Report Descriptor for 3rd-party mouse!\n\0".as_ptr());
+                }
+            }
+        }
+        XHCI_MOUSE_PROFILE = parsed_profile;
+
+        // Only fall back to SET_PROTOCOL(0) Boot Protocol if Report Descriptor wasn't valid
+        if !parsed_profile.valid && mouse_is_boot {
+            let setup_lo4: u32 = 0x21 | (0x0B << 8) | (0 << 16);
+            let setup_hi4: u32 = mouse_iface_num as u32;
+            push_ep0_trb(dev, setup_lo4, setup_hi4, 8, (2 << 10) | (0 << 16) | (1 << 6));
+            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
+            core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+            ring_doorbell(slot_id, 1);
+            let t_setproto = now_ticks();
+            let tsc_setproto = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+                if ticks_elapsed_since(t_setproto) >= TICKS_1S || tsc_ms_elapsed(tsc_setproto) >= 300 { break; }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
+        }
+
+        let mouse_ep_num = mouse_ep_addr & 0x0F;
+        let mouse_dci = (mouse_ep_num as u32) * 2 + 1;
+        let max_ctx_dci = if kb_dci > mouse_dci { kb_dci } else { mouse_dci };
+        let mut m_ring_phys = 0u32;
+        let m_ring = crate::heap::kmalloc_ap(4096, &mut m_ring_phys) as *mut u32;
+        if !m_ring.is_null() && m_ring_phys != 0 && mouse_dci > 1 {
+            core::ptr::write_bytes(m_ring, 0, 1024);
+            let input_ctx = dev.input_ctx as *mut u32;
+            core::ptr::write_bytes(input_ctx as *mut u8, 0, 4096);
+            core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << mouse_dci));
+
+            let slot_ctx = input_slot_ctx(input_ctx);
+            core::ptr::write_volatile(slot_ctx.add(0), (max_ctx_dci << 27) | ((dev.speed & 0xF) << 20));
+            core::ptr::write_volatile(slot_ctx.add(1), (dev.port & 0xFF) << 16);
+
+            let ep_ctx = input_ep_ctx(input_ctx, mouse_dci as usize);
+            let interval_val: u32 = if dev.speed >= 3 {
+                mouse_ep_interval as u32
+            } else {
+                let mut e: u32 = 0;
+                while e < 10 && (1u32 << e) < mouse_ep_interval as u32 { e += 1; }
+                e + 3
+            };
+            core::ptr::write_volatile(ep_ctx.add(0), interval_val << 16);
+            core::ptr::write_volatile(ep_ctx.add(1),
+                (3 << 1) | (7 << 3) | (((if mouse_ep_max_packet > 0 { mouse_ep_max_packet } else { 8 }) as u32 & 0x7FF) << 16)
+            );
+            let m_ring_ptr = m_ring_phys as u64;
+            core::ptr::write_volatile(ep_ctx.add(2), (m_ring_ptr as u32) | 1);
+            core::ptr::write_volatile(ep_ctx.add(3), (m_ring_ptr >> 32) as u32);
+            core::ptr::write_volatile(ep_ctx.add(4), 8);
+
+            core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
+            push_command_trb(dev.input_ctx_phys as u32, (dev.input_ctx_phys as u64 >> 32) as u32, 0,
+                             (12 << 10) | (slot_id << 24));
+
+            let t_cfgep = now_ticks();
+            let tsc_cfgep = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
+                if ticks_elapsed_since(t_cfgep) >= TICKS_1S || tsc_ms_elapsed(tsc_cfgep) >= 300 { break; }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
+
+            let m_slot_done = core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID);
+            if m_slot_done > 0 && m_slot_done != 255 {
+                let mut hid_buf_phys = 0u32;
+                let hid_buf = crate::heap::kmalloc_ap(64, &mut hid_buf_phys) as *mut u8;
+                if !hid_buf.is_null() && hid_buf_phys != 0 {
+                    core::ptr::write_bytes(hid_buf, 0, 64);
+                    print_serial(b"RUST xHCI: Mouse Configure Endpoint SUCCESS!\n\0".as_ptr());
+                    XHCI_MOUSE_SLOT = slot_id;
+                    XHCI_MOUSE_DCI = mouse_dci;
+                    XHCI_MOUSE_INT_RING = m_ring as u64;
+                    XHCI_MOUSE_INT_PHYS = m_ring_phys as u64;
+                    XHCI_MOUSE_INT_ENQ = 0;
+                    XHCI_MOUSE_INT_CYCLE = 1;
+                    XHCI_MOUSE_MAX_PKT = if mouse_ep_max_packet > 0 && mouse_ep_max_packet <= 64 { mouse_ep_max_packet } else { 8 };
+                    XHCI_MOUSE_HID_BUF = hid_buf as u64;
+                    XHCI_MOUSE_HID_PHYS = hid_buf_phys as u64;
+                    queue_mouse_transfer();
+                    dev.configured = true;
+                    set_xhci_stage_at_least(5);
+                    outcome = ConfigOutcome::Hid;
+                    print_serial(b"RUST xHCI: Mouse/Trackpad HID polling ACTIVE!\n\0".as_ptr());
+                }
+            }
+        }
+    }
+
+    if found_mtp_in && found_mtp_out && core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) == 0 {
+        print_serial(b"RUST xHCI: Configuring Mobile / MTP endpoints...\n\0".as_ptr());
+        if !dev.configured {
+            let setup_cfg: u32 = 0x00 | (9 << 8) | (1 << 16);
+            push_ep0_trb(dev, setup_cfg, 0, 8, (2 << 10) | (0 << 16) | (1 << 6));
+            push_ep0_trb(dev, 0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5));
+            core::ptr::write_volatile(&raw mut XHCI_TRANSFER_DONE, 0);
+            ring_doorbell(slot_id, 1);
+            let tc = now_ticks();
+            let tsc_cfg = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_TRANSFER_DONE) == 0 {
+                if ticks_elapsed_since(tc) >= TICKS_1S || tsc_ms_elapsed(tsc_cfg) >= 300 { break; }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
+            }
         }
 
         let ep_in_num = (mtp_in_addr & 0x0F) as u32;
@@ -1972,88 +2142,118 @@ unsafe fn configure_mtp_device(dev_idx: usize) -> bool {
         let ep_out_num = (mtp_out_addr & 0x0F) as u32;
         let dci_out = ep_out_num * 2;
         let max_dci = if dci_in > dci_out { dci_in } else { dci_out };
+        if mtp_in_max_pkt == 0 { mtp_in_max_pkt = 512; }
+        if mtp_out_max_pkt == 0 { mtp_out_max_pkt = 512; }
 
         let mut in_ring_phys = 0u32;
         let in_ring = crate::heap::kmalloc_ap(4096, &mut in_ring_phys) as *mut u32;
-        core::ptr::write_bytes(in_ring, 0, 1024);
         let mut out_ring_phys = 0u32;
         let out_ring = crate::heap::kmalloc_ap(4096, &mut out_ring_phys) as *mut u32;
-        core::ptr::write_bytes(out_ring, 0, 1024);
+        if !in_ring.is_null() && in_ring_phys != 0 && !out_ring.is_null() && out_ring_phys != 0 {
+            core::ptr::write_bytes(in_ring, 0, 1024);
+            core::ptr::write_bytes(out_ring, 0, 1024);
 
-        let input_ctx = dev.input_ctx as *mut u32;
-        core::ptr::write_bytes(input_ctx, 0, 1024);
-        core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << dci_in) | (1 << dci_out));
+            let input_ctx = dev.input_ctx as *mut u32;
+            core::ptr::write_bytes(input_ctx as *mut u8, 0, 4096);
+            core::ptr::write_volatile(input_ctx.add(1), (1 << 0) | (1 << dci_in) | (1 << dci_out));
 
-        let slot_ctx = input_ctx.add(8);
-        core::ptr::write_volatile(slot_ctx.add(0), (max_dci << 27) | ((dev.speed & 0xF) << 20));
-        core::ptr::write_volatile(slot_ctx.add(1), ((dev.port) & 0xFF) << 16);
+            let slot_ctx = input_slot_ctx(input_ctx);
+            core::ptr::write_volatile(slot_ctx.add(0), (max_dci << 27) | ((dev.speed & 0xF) << 20));
+            core::ptr::write_volatile(slot_ctx.add(1), (dev.port & 0xFF) << 16);
 
-        let ep_in_ctx = input_ctx.add(8 + (dci_in as usize) * 8);
-        core::ptr::write_volatile(ep_in_ctx.add(0), 0);
-        core::ptr::write_volatile(ep_in_ctx.add(1), (3 << 1) | (6 << 3) | ((mtp_in_max_pkt as u32 & 0x7FF) << 16));
-        let in_ptr = in_ring_phys as u64;
-        core::ptr::write_volatile(ep_in_ctx.add(2), (in_ptr as u32) | 1);
-        core::ptr::write_volatile(ep_in_ctx.add(3), (in_ptr >> 32) as u32);
-        core::ptr::write_volatile(ep_in_ctx.add(4), mtp_in_max_pkt as u32);
+            let ep_in_ctx = input_ep_ctx(input_ctx, dci_in as usize);
+            core::ptr::write_volatile(ep_in_ctx.add(0), 0);
+            core::ptr::write_volatile(ep_in_ctx.add(1), (3 << 1) | (6 << 3) | ((mtp_in_max_pkt as u32 & 0x7FF) << 16));
+            let in_ptr = in_ring_phys as u64;
+            core::ptr::write_volatile(ep_in_ctx.add(2), (in_ptr as u32) | 1);
+            core::ptr::write_volatile(ep_in_ctx.add(3), (in_ptr >> 32) as u32);
+            core::ptr::write_volatile(ep_in_ctx.add(4), mtp_in_max_pkt as u32);
 
-        let ep_out_ctx = input_ctx.add(8 + (dci_out as usize) * 8);
-        core::ptr::write_volatile(ep_out_ctx.add(0), 0);
-        core::ptr::write_volatile(ep_out_ctx.add(1), (3 << 1) | (2 << 3) | ((mtp_out_max_pkt as u32 & 0x7FF) << 16));
-        let out_ptr = out_ring_phys as u64;
-        core::ptr::write_volatile(ep_out_ctx.add(2), (out_ptr as u32) | 1);
-        core::ptr::write_volatile(ep_out_ctx.add(3), (out_ptr >> 32) as u32);
-        core::ptr::write_volatile(ep_out_ctx.add(4), mtp_out_max_pkt as u32);
+            let ep_out_ctx = input_ep_ctx(input_ctx, dci_out as usize);
+            core::ptr::write_volatile(ep_out_ctx.add(0), 0);
+            core::ptr::write_volatile(ep_out_ctx.add(1), (3 << 1) | (2 << 3) | ((mtp_out_max_pkt as u32 & 0x7FF) << 16));
+            let out_ptr = out_ring_phys as u64;
+            core::ptr::write_volatile(ep_out_ctx.add(2), (out_ptr as u32) | 1);
+            core::ptr::write_volatile(ep_out_ctx.add(3), (out_ptr >> 32) as u32);
+            core::ptr::write_volatile(ep_out_ctx.add(4), mtp_out_max_pkt as u32);
 
-        core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
-        push_command_trb(dev.input_ctx_phys as u32, (dev.input_ctx_phys as u64 >> 32) as u32, 0,
-                         (12 << 10) | (slot_id << 24));
+            core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 0);
+            push_command_trb(dev.input_ctx_phys as u32, (dev.input_ctx_phys as u64 >> 32) as u32, 0,
+                             (12 << 10) | (slot_id << 24));
 
-        let te = now_ticks();
-        while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
-            if ticks_elapsed_since(te) >= TICKS_1S { break; }
-            rust_xhci_handle_irq(core::ptr::null());
-            wait_ticks(1);
-        }
-
-        if core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) != 255 {
-            print_serial(b"RUST xHCI: MTP Configure Endpoint SUCCESS!\n\0".as_ptr());
-            core::ptr::write_volatile(&raw mut XHCI_MTP_SLOT, slot_id);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DCI, dci_in);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DCI, dci_out);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_RING, in_ring as u64);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_PHYS, in_ring_phys as u64);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_ENQ, 0);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_IN_CYCLE, 1);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_RING, out_ring as u64);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_PHYS, out_ring_phys as u64);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_ENQ, 0);
-            core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_CYCLE, 1);
-
-            if core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DMA_BUF) == 0 {
-                let mut dma_phys = 0u32;
-                let dma_buf = crate::heap::kmalloc_ap(16384, &mut dma_phys) as *mut u8;
-                core::ptr::write_bytes(dma_buf, 0, 16384);
-                core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DMA_BUF, dma_buf as u64);
-                core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DMA_PHYS, dma_phys as u64);
+            let te = now_ticks();
+            let tsc_e = rdtsc();
+            while core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID) == 0 {
+                if ticks_elapsed_since(te) >= TICKS_1S || tsc_ms_elapsed(tsc_e) >= 300 {
+                    print_serial(b"RUST xHCI: Timeout Configure Endpoint for MTP\n\0".as_ptr());
+                    break;
+                }
+                rust_xhci_handle_irq(core::ptr::null());
+                wait_ticks(1);
             }
-            if core::ptr::read_volatile(&raw const XHCI_MTP_IN_DMA_BUF) == 0 {
-                let mut dma_phys = 0u32;
-                let dma_buf = crate::heap::kmalloc_ap(16384, &mut dma_phys) as *mut u8;
-                core::ptr::write_bytes(dma_buf, 0, 16384);
-                core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DMA_BUF, dma_buf as u64);
-                core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DMA_PHYS, dma_phys as u64);
+
+            let mtp_slot_done = core::ptr::read_volatile(&raw const XHCI_LAST_SLOT_ID);
+            if mtp_slot_done > 0 && mtp_slot_done != 255 {
+                let mut dma_ok = true;
+                if core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DMA_BUF) == 0 {
+                    let mut dma_phys = 0u32;
+                    let dma_buf = crate::heap::kmalloc_ap(16384, &mut dma_phys) as *mut u8;
+                    if dma_buf.is_null() || dma_phys == 0 {
+                        dma_ok = false;
+                    } else {
+                        core::ptr::write_bytes(dma_buf, 0, 16384);
+                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DMA_BUF, dma_buf as u64);
+                        core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DMA_PHYS, dma_phys as u64);
+                    }
+                }
+                if dma_ok && core::ptr::read_volatile(&raw const XHCI_MTP_IN_DMA_BUF) == 0 {
+                    let mut dma_phys = 0u32;
+                    let dma_buf = crate::heap::kmalloc_ap(16384, &mut dma_phys) as *mut u8;
+                    if dma_buf.is_null() || dma_phys == 0 {
+                        dma_ok = false;
+                    } else {
+                        core::ptr::write_bytes(dma_buf, 0, 16384);
+                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DMA_BUF, dma_buf as u64);
+                        core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DMA_PHYS, dma_phys as u64);
+                    }
+                }
+                if dma_ok {
+                    print_serial(b"RUST xHCI: MTP Configure Endpoint SUCCESS!\n\0".as_ptr());
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_SLOT, slot_id);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DCI, dci_in);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_DCI, dci_out);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_IN_RING, in_ring as u64);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_IN_PHYS, in_ring_phys as u64);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_IN_ENQ, 0);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_IN_CYCLE, 1);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_RING, out_ring as u64);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_PHYS, out_ring_phys as u64);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_ENQ, 0);
+                    core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_CYCLE, 1);
+                    print_serial(b"RUST xHCI: Mobile Data Transfer Ready!\n\0".as_ptr());
+                    if emit_bootlog {
+                        set_xhci_debug_msg(b"xHCI: Mobile MTP ready!\0".as_ptr());
+                    }
+                    dev.configured = true;
+                    return ConfigOutcome::Mtp;
+                }
+            } else {
+                print_serial(b"RUST xHCI: MTP Configure Endpoint FAILED\n\0".as_ptr());
             }
-            print_serial(b"RUST xHCI: Mobile Data Transfer Ready!\n\0".as_ptr());
-            dev.configured = true;
-            return true;
-        } else {
-            print_serial(b"RUST xHCI: MTP Configure Endpoint FAILED\n\0".as_ptr());
         }
     }
-    false
+
+    if outcome == ConfigOutcome::Unsupported && !found_mtp_in && found_bt_int && core::ptr::read_volatile(&raw const XHCI_BT_SLOT) == 0 {
+        print_serial(b"RUST xHCI: Configuring Bluetooth endpoints...\n\0".as_ptr());
+        if configure_bt_device(dev_idx, bt_int_addr, bt_int_max_pkt, bt_int_interval, bt_bulk_out_addr, bt_bulk_out_max_pkt) {
+            return ConfigOutcome::Bt;
+        }
+    }
+
+    outcome
 }
 
-/// Instantaneous non-blocking hotplug polling.
+/// Instantaneous non-blocking hotplug polling (modeled on Linux xhci_hub_status_data).
 /// Returns:
 ///   1 = MTP Phone connected
 ///  -1 = MTP Phone disconnected
@@ -2064,34 +2264,61 @@ pub unsafe extern "C" fn rust_xhci_poll_hotplug() -> i32 {
         return 0;
     }
 
+    let max_ports = if XHCI_MAX_PORTS > 32 { 32 } else { XHCI_MAX_PORTS };
     let mtp_slot = core::ptr::read_volatile(&raw const XHCI_MTP_SLOT);
+    let mouse_slot = core::ptr::read_volatile(&raw const XHCI_MOUSE_SLOT);
+    let bt_slot = core::ptr::read_volatile(&raw const XHCI_BT_SLOT);
 
     // 1. Check if any previously registered device disconnected
-    for i in 0..4 {
+    for i in 0..MAX_XHCI_DEVICES {
         let slot = XHCI_DEVICES[i].slot_id;
         let port = XHCI_DEVICES[i].port;
-        if slot != 0 && port >= 1 && port <= XHCI_MAX_PORTS {
+        if slot != 0 && port >= 1 && port <= max_ports {
             let paddr = portsc_addr(port);
             let status = core::ptr::read_volatile(paddr);
+            if status == 0xFFFF_FFFF {
+                return 0;
+            }
             if status & PORTSC_CCS == 0 {
-                let was_mtp = (slot == mtp_slot);
+                let was_mtp = slot == mtp_slot;
                 let mut buf = [0u8; 16];
                 print_serial(b"RUST xHCI: Device disconnected on port \0".as_ptr());
                 print_serial(format_num(port as usize, &mut buf).as_ptr());
                 print_serial(b"\n\0".as_ptr());
 
-                // Disable slot command (Type 10)
-                push_command_trb(0, 0, 0, (10 << 10) | (slot << 24));
-                let dcbaa = XHCI_DCBAAP as *mut u64;
-                if dcbaa as usize != 0 {
-                    core::ptr::write_volatile(dcbaa.add(slot as usize), 0);
+                if port <= 32 {
+                    XHCI_PROBED_PORTS &= !(1u32 << (port - 1));
+                }
+                if (status & PORTSC_CSC) != 0 {
+                    core::ptr::write_volatile(paddr, portsc_neutral(status) | PORTSC_CSC);
                 }
 
-                // Clear device record
+                disable_slot(slot);
                 XHCI_DEVICES[i].slot_id = 0;
                 XHCI_DEVICES[i].port = 0;
                 XHCI_DEVICES[i].configured = false;
 
+                for k in 0..MAX_XHCI_KEYBOARDS {
+                    if core::ptr::read_volatile(&raw const XHCI_KEYBOARDS[k].slot_id) == slot {
+                        core::ptr::write_volatile(&raw mut XHCI_KEYBOARDS[k].slot_id, 0);
+                        core::ptr::write_volatile(&raw mut XHCI_KEYBOARDS[k].dci, 0);
+                        core::ptr::write_volatile(&raw mut XHCI_KEYBOARDS[k].int_ring, 0);
+                        core::ptr::write_volatile(&raw mut XHCI_KEYBOARDS[k].hid_buf, 0);
+                        XHCI_KEYBOARDS[k].prev_keys = [0; 6];
+                        XHCI_KEYBOARDS[k].prev_mods = 0;
+                    }
+                }
+                if slot == mouse_slot {
+                    core::ptr::write_volatile(&raw mut XHCI_MOUSE_SLOT, 0);
+                    core::ptr::write_volatile(&raw mut XHCI_MOUSE_DCI, 0);
+                    core::ptr::write_volatile(&raw mut XHCI_MOUSE_INT_RING, 0);
+                    XHCI_MOUSE_PROFILE = HidMouseProfile::empty();
+                }
+                if slot == bt_slot {
+                    core::ptr::write_volatile(&raw mut XHCI_BT_SLOT, 0);
+                    core::ptr::write_volatile(&raw mut XHCI_BT_INT_IN_RING, 0);
+                    core::ptr::write_volatile(&raw mut XHCI_BT_BULK_OUT_RING, 0);
+                }
                 if was_mtp {
                     core::ptr::write_volatile(&raw mut XHCI_MTP_SLOT, 0);
                     core::ptr::write_volatile(&raw mut XHCI_MTP_IN_DCI, 0);
@@ -2104,57 +2331,69 @@ pub unsafe extern "C" fn rust_xhci_poll_hotplug() -> i32 {
         }
     }
 
-    // 2. Scan ports for any newly connected device
-    let max_ports = if XHCI_MAX_PORTS > 32 { 32 } else { XHCI_MAX_PORTS };
+    // 2. Scan ports for genuinely new connect / CSC change events without re-probing
+    //    already-probed non-MTP, failed, or active ports.
     let mut p = 1u32;
     while p <= max_ports {
         let paddr = portsc_addr(p);
         let status = core::ptr::read_volatile(paddr);
-        if status & PORTSC_CCS != 0 {
-            // Acknowledge Connect Status Change (CSC) if set
-            let w1c_mask = 0x00FE0000u32;
-            if status & PORTSC_CSC != 0 {
-                core::ptr::write_volatile(paddr, (status & !w1c_mask) | PORTSC_CSC);
-            }
+        if status == 0xFFFF_FFFF {
+            return 0;
+        }
+        let port_bit = 1u32 << (p - 1);
+        let csc_set = (status & PORTSC_CSC) != 0;
 
-            // Check if this port already has an active device (slot allocated)
-            let mut known = false;
-            for i in 0..4 {
-                if XHCI_DEVICES[i].port == p && XHCI_DEVICES[i].slot_id != 0 {
-                    known = true;
-                    break;
-                }
-            }
-            if !known {
-                let mut buf = [0u8; 16];
-                print_serial(b"RUST xHCI hotplug: New device on port \0".as_ptr());
-                print_serial(format_num(p as usize, &mut buf).as_ptr());
-                print_serial(b"\n\0".as_ptr());
+        // Acknowledge Connect Status Change (CSC = bit 17) safely without touching PED (bit 1).
+        if csc_set {
+            core::ptr::write_volatile(paddr, portsc_neutral(status) | PORTSC_CSC);
+        }
 
-                if try_enumerate_port(p) {
-                    let mut configured_ok = false;
-                    for i in 0..4 {
-                        if XHCI_DEVICES[i].port == p && XHCI_DEVICES[i].slot_id != 0 && !XHCI_DEVICES[i].configured {
-                            if configure_mtp_device(i) {
-                                configured_ok = true;
-                                return 1; // Phone connected!
-                            }
-                        }
+        if (status & PORTSC_CCS) == 0 {
+            XHCI_PROBED_PORTS &= !port_bit;
+            p += 1;
+            continue;
+        }
+
+        // Check if this port already has an active device (slot allocated)
+        let mut known = false;
+        for i in 0..MAX_XHCI_DEVICES {
+            if XHCI_DEVICES[i].port == p && XHCI_DEVICES[i].slot_id != 0 {
+                known = true;
+                break;
+            }
+        }
+        if known {
+            XHCI_PROBED_PORTS |= port_bit;
+            p += 1;
+            continue;
+        }
+
+        // Only probe if this connected port hasn't been probed yet, or a new CSC edge fired.
+        if (XHCI_PROBED_PORTS & port_bit) != 0 && !csc_set {
+            p += 1;
+            continue;
+        }
+
+        XHCI_PROBED_PORTS |= port_bit;
+        let mut buf = [0u8; 16];
+        print_serial(b"RUST xHCI hotplug: New device on port \0".as_ptr());
+        print_serial(format_num(p as usize, &mut buf).as_ptr());
+        print_serial(b"\n\0".as_ptr());
+
+        if try_enumerate_port_opts(p, false) {
+            for i in 0..MAX_XHCI_DEVICES {
+                if XHCI_DEVICES[i].port == p && XHCI_DEVICES[i].slot_id != 0 && !XHCI_DEVICES[i].configured {
+                    let outcome = configure_usb_device(i, true, false);
+                    if outcome == ConfigOutcome::Mtp {
+                        return 1; // Phone connected!
                     }
-                    if !configured_ok {
-                        // Slot failed configuration - disable slot to prevent slot exhaustion
-                        for i in 0..4 {
-                            if XHCI_DEVICES[i].port == p && XHCI_DEVICES[i].slot_id != 0 && !XHCI_DEVICES[i].configured {
-                                let slot = XHCI_DEVICES[i].slot_id;
-                                push_command_trb(0, 0, 0, (10 << 10) | (slot << 24));
-                                let dcbaa = XHCI_DCBAAP as *mut u64;
-                                if dcbaa as usize != 0 {
-                                    core::ptr::write_volatile(dcbaa.add(slot as usize), 0);
-                                }
-                                XHCI_DEVICES[i].slot_id = 0;
-                                XHCI_DEVICES[i].port = 0;
-                            }
-                        }
+                    if outcome == ConfigOutcome::Unsupported {
+                        // Free the xHCI slot while keeping XHCI_PROBED_PORTS bit set
+                        // so non-MTP / unsupported devices are never re-probed.
+                        let slot = XHCI_DEVICES[i].slot_id;
+                        disable_slot(slot);
+                        XHCI_DEVICES[i].slot_id = 0;
+                        XHCI_DEVICES[i].port = 0;
                     }
                 }
             }
@@ -2176,8 +2415,11 @@ pub unsafe fn xhci_mtp_is_connected() -> i32 {
 }
 
 pub unsafe fn xhci_mtp_write(data: *const u8, len: u32) -> i32 {
-    if core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) == 0 ||
-       core::ptr::read_volatile(&raw const XHCI_MTP_OUT_RING) == 0 || len == 0 {
+    if data.is_null() || len == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_OUT_RING) == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DMA_BUF) == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DMA_PHYS) == 0 {
         return -1;
     }
     let copy_len = if len > 16384 { 16384 } else { len };
@@ -2194,6 +2436,7 @@ pub unsafe fn xhci_mtp_write(data: *const u8, len: u32) -> i32 {
     core::ptr::write_volatile(trb.add(2), copy_len);
     // Type=1 (Normal), IOC = (1 << 5), Cycle
     let dword3 = (1 << 10) | (1 << 5) | cycle;
+    dma_wmb();
     core::ptr::write_volatile(trb.add(3), dword3);
 
     let mut next = idx + 1;
@@ -2203,6 +2446,7 @@ pub unsafe fn xhci_mtp_write(data: *const u8, len: u32) -> i32 {
         core::ptr::write_volatile(link.add(0), out_phys as u32);
         core::ptr::write_volatile(link.add(1), (out_phys >> 32) as u32);
         core::ptr::write_volatile(link.add(2), 0);
+        dma_wmb();
         core::ptr::write_volatile(link.add(3), (6 << 10) | (1 << 1) | cycle);
         next = 0;
         core::ptr::write_volatile(&raw mut XHCI_MTP_OUT_CYCLE, cycle ^ 1);
@@ -2243,8 +2487,11 @@ pub unsafe fn xhci_mtp_write(data: *const u8, len: u32) -> i32 {
 }
 
 pub unsafe fn xhci_mtp_read_timeout(buffer: *mut u8, max_len: u32, timeout_ms: u32) -> i32 {
-    if core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) == 0 ||
-       core::ptr::read_volatile(&raw const XHCI_MTP_IN_RING) == 0 || max_len == 0 {
+    if buffer.is_null() || max_len == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_IN_RING) == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_IN_DMA_BUF) == 0 ||
+       core::ptr::read_volatile(&raw const XHCI_MTP_IN_DMA_PHYS) == 0 {
         return -1;
     }
 
@@ -2275,6 +2522,7 @@ pub unsafe fn xhci_mtp_read_timeout(buffer: *mut u8, max_len: u32, timeout_ms: u
     core::ptr::write_volatile(trb.add(2), req_len);
     // Type=1 (Normal), IOC = (1 << 5), ISP = (1 << 2), Cycle
     let dword3 = (1 << 10) | (1 << 5) | (1 << 2) | cycle;
+    dma_wmb();
     core::ptr::write_volatile(trb.add(3), dword3);
 
     let mut next = idx + 1;
@@ -2284,6 +2532,7 @@ pub unsafe fn xhci_mtp_read_timeout(buffer: *mut u8, max_len: u32, timeout_ms: u
         core::ptr::write_volatile(link.add(0), in_phys as u32);
         core::ptr::write_volatile(link.add(1), (in_phys >> 32) as u32);
         core::ptr::write_volatile(link.add(2), 0);
+        dma_wmb();
         core::ptr::write_volatile(link.add(3), (6 << 10) | (1 << 1) | cycle);
         next = 0;
         core::ptr::write_volatile(&raw mut XHCI_MTP_IN_CYCLE, cycle ^ 1);
@@ -2435,6 +2684,7 @@ unsafe fn push_ep0_trb(dev: &mut XhciDevice, dword0: u32, dword1: u32, dword2: u
     core::ptr::write_volatile(trb.add(0), dword0);
     core::ptr::write_volatile(trb.add(1), dword1);
     core::ptr::write_volatile(trb.add(2), dword2);
+    dma_wmb();
     core::ptr::write_volatile(trb.add(3), dword3);
 
     let mut next = idx + 1;
@@ -2444,27 +2694,36 @@ unsafe fn push_ep0_trb(dev: &mut XhciDevice, dword0: u32, dword1: u32, dword2: u
         core::ptr::write_volatile(link.add(0), dev.ep0_ring_phys as u32);
         core::ptr::write_volatile(link.add(1), (dev.ep0_ring_phys >> 32) as u32);
         core::ptr::write_volatile(link.add(2), 0);
+        dma_wmb();
         core::ptr::write_volatile(link.add(3), (6 << 10) | (1 << 1) | cycle);
         next = 0;
         dev.ep0_cycle ^= 1;
     }
+    dma_wmb();
     dev.ep0_enq = next;
 }
 
 unsafe fn ring_doorbell(slot_id: u32, target: u32) {
+    if XHCI_MMIO_BASE == 0 {
+        return;
+    }
+    dma_wmb();
     let db_off = core::ptr::read_volatile((XHCI_MMIO_BASE + 0x14) as *const u32) & !0x3;
     let db_addr = (XHCI_MMIO_BASE + db_off as usize + (slot_id as usize) * 4) as *mut u32;
     core::ptr::write_volatile(db_addr, target);
 }
 
-unsafe fn queue_keyboard_transfer() {
-    if XHCI_KB_INT_RING == 0 || XHCI_KB_HID_BUF == 0 { return; }
+unsafe fn queue_keyboard_transfer(kb_idx: usize) {
+    if kb_idx >= MAX_XHCI_KEYBOARDS { return; }
+    let ring_addr = XHCI_KEYBOARDS[kb_idx].int_ring;
+    let buf_virt = XHCI_KEYBOARDS[kb_idx].hid_buf;
+    if ring_addr == 0 || buf_virt == 0 { return; }
 
-    let base = XHCI_KB_INT_RING as *mut u32;
-    let idx = XHCI_KB_INT_ENQ;
-    let cycle = XHCI_KB_INT_CYCLE;
+    let base = ring_addr as *mut u32;
+    let idx = XHCI_KEYBOARDS[kb_idx].int_enq;
+    let cycle = XHCI_KEYBOARDS[kb_idx].int_cycle;
 
-    let buf = XHCI_KB_HID_PHYS;
+    let buf = XHCI_KEYBOARDS[kb_idx].hid_phys;
     let trb = base.add((idx as usize) * 4);
 
     // Normal TRB (Type 1): pointer to HID buffer, length = 8, IOC = 1, ISP = 1
@@ -2472,54 +2731,103 @@ unsafe fn queue_keyboard_transfer() {
     core::ptr::write_volatile(trb.add(1), (buf >> 32) as u32);
     core::ptr::write_volatile(trb.add(2), 8); // Transfer Length = 8 bytes (boot keyboard report)
     let dword3 = (1 << 10) | (1 << 5) | (1 << 2) | cycle; // Type=1 (Normal), IOC, ISP, Cycle
+    dma_wmb();
     core::ptr::write_volatile(trb.add(3), dword3);
 
     let mut next = idx + 1;
     if next == 255 {
         let link = base.add(255 * 4);
-        core::ptr::write_volatile(link.add(0), XHCI_KB_INT_PHYS as u32);
-        core::ptr::write_volatile(link.add(1), (XHCI_KB_INT_PHYS >> 32) as u32);
+        let ring_phys = XHCI_KEYBOARDS[kb_idx].int_phys;
+        core::ptr::write_volatile(link.add(0), ring_phys as u32);
+        core::ptr::write_volatile(link.add(1), (ring_phys >> 32) as u32);
         core::ptr::write_volatile(link.add(2), 0);
+        dma_wmb();
         core::ptr::write_volatile(link.add(3), (6 << 10) | (1 << 1) | cycle);
         next = 0;
-        XHCI_KB_INT_CYCLE ^= 1;
+        XHCI_KEYBOARDS[kb_idx].int_cycle ^= 1;
     }
-    XHCI_KB_INT_ENQ = next;
+    XHCI_KEYBOARDS[kb_idx].int_enq = next;
 
     // Ring doorbell for keyboard slot, target = DCI of interrupt endpoint
-    ring_doorbell(XHCI_KB_SLOT, XHCI_KB_DCI);
+    ring_doorbell(XHCI_KEYBOARDS[kb_idx].slot_id, XHCI_KEYBOARDS[kb_idx].dci);
+}
+
+unsafe fn queue_mouse_transfer() {
+    if XHCI_MOUSE_INT_RING == 0 || XHCI_MOUSE_HID_BUF == 0 { return; }
+
+    let base = XHCI_MOUSE_INT_RING as *mut u32;
+    let idx = XHCI_MOUSE_INT_ENQ;
+    let cycle = XHCI_MOUSE_INT_CYCLE;
+
+    let buf = XHCI_MOUSE_HID_PHYS;
+    let trb = base.add((idx as usize) * 4);
+
+    let pkt_len = if XHCI_MOUSE_MAX_PKT > 0 && XHCI_MOUSE_MAX_PKT <= 64 { XHCI_MOUSE_MAX_PKT as u32 } else { 8 };
+
+    core::ptr::write_volatile(trb.add(0), buf as u32);
+    core::ptr::write_volatile(trb.add(1), (buf >> 32) as u32);
+    core::ptr::write_volatile(trb.add(2), pkt_len); // Full packet length
+    let dword3 = (1 << 10) | (1 << 5) | (1 << 2) | cycle; // Normal, IOC, ISP, Cycle
+    dma_wmb();
+    core::ptr::write_volatile(trb.add(3), dword3);
+
+    let mut next = idx + 1;
+    if next == 255 {
+        let link = base.add(255 * 4);
+        core::ptr::write_volatile(link.add(0), XHCI_MOUSE_INT_PHYS as u32);
+        core::ptr::write_volatile(link.add(1), (XHCI_MOUSE_INT_PHYS >> 32) as u32);
+        core::ptr::write_volatile(link.add(2), 0);
+        dma_wmb();
+        core::ptr::write_volatile(link.add(3), (6 << 10) | (1 << 1) | cycle);
+        next = 0;
+        XHCI_MOUSE_INT_CYCLE ^= 1;
+    }
+    XHCI_MOUSE_INT_ENQ = next;
+
+    ring_doorbell(XHCI_MOUSE_SLOT, XHCI_MOUSE_DCI);
 }
 
 unsafe fn push_command_trb(dword0: u32, dword1: u32, dword2: u32, mut dword3: u32) {
-    let base = XHCI_CMD_RING_BASE as *mut u32;
-    let mut idx = XHCI_CMD_INDEX;
-    let cycle = XHCI_CMD_CYCLE;
-
-    dword3 &= !1;
-    dword3 |= cycle;
-
-    let trb = base.add((idx as usize) * 4);
-    core::ptr::write_volatile(trb.add(0), dword0);
-    core::ptr::write_volatile(trb.add(1), dword1);
-    core::ptr::write_volatile(trb.add(2), dword2);
-    core::ptr::write_volatile(trb.add(3), dword3);
-
-    idx += 1;
-    if idx == 255 {
-        let link_trb = base.add(255 * 4);
-        core::ptr::write_volatile(link_trb.add(0), XHCI_CMD_RING_PHYS as u32);
-        core::ptr::write_volatile(link_trb.add(1), (XHCI_CMD_RING_PHYS >> 32) as u32);
-        core::ptr::write_volatile(link_trb.add(2), 0);
-        core::ptr::write_volatile(link_trb.add(3), (6 << 10) | (1 << 1) | cycle);
-        idx = 0;
-        XHCI_CMD_CYCLE ^= 1;
+    let irq_flags = irq_save_disable();
+    while XHCI_CMD_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
     }
+    let base = XHCI_CMD_RING_BASE as *mut u32;
+    if !base.is_null() && XHCI_MMIO_BASE != 0 {
+        let mut idx = XHCI_CMD_INDEX;
+        let cycle = XHCI_CMD_CYCLE;
 
-    XHCI_CMD_INDEX = idx;
+        dword3 &= !1;
+        dword3 |= cycle;
 
-    let db_off = core::ptr::read_volatile((XHCI_MMIO_BASE + 0x14) as *const u32) & !0x3;
-    let db_addr = (XHCI_MMIO_BASE + db_off as usize) as *mut u32;
-    core::ptr::write_volatile(db_addr, 0);
+        let trb = base.add((idx as usize) * 4);
+        core::ptr::write_volatile(trb.add(0), dword0);
+        core::ptr::write_volatile(trb.add(1), dword1);
+        core::ptr::write_volatile(trb.add(2), dword2);
+        dma_wmb();
+        core::ptr::write_volatile(trb.add(3), dword3);
+
+        idx += 1;
+        if idx == 255 {
+            let link_trb = base.add(255 * 4);
+            core::ptr::write_volatile(link_trb.add(0), XHCI_CMD_RING_PHYS as u32);
+            core::ptr::write_volatile(link_trb.add(1), (XHCI_CMD_RING_PHYS >> 32) as u32);
+            core::ptr::write_volatile(link_trb.add(2), 0);
+            dma_wmb();
+            core::ptr::write_volatile(link_trb.add(3), (6 << 10) | (1 << 1) | cycle);
+            idx = 0;
+            XHCI_CMD_CYCLE ^= 1;
+        }
+
+        XHCI_CMD_INDEX = idx;
+        dma_wmb();
+
+        let db_off = core::ptr::read_volatile((XHCI_MMIO_BASE + 0x14) as *const u32) & !0x3;
+        let db_addr = (XHCI_MMIO_BASE + db_off as usize) as *mut u32;
+        core::ptr::write_volatile(db_addr, 0);
+    }
+    XHCI_CMD_LOCK.store(false, Ordering::Release);
+    irq_restore(irq_flags);
 }
 
 // xHCI register offsets
@@ -2539,17 +2847,42 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
         if base == 0 || XHCI_EVENT_RING_BASE == 0 {
             return _regs as u64;
         }
+        // Fast-path for compositor polling (_regs == NULL): check the Event Ring
+        // TRB cycle bit in cacheable DMA RAM before taking locks or touching
+        // uncached PCIe MMIO registers (USBSTS/IMAN).
+        if _regs.is_null() {
+            let ring_base = XHCI_EVENT_RING_BASE as *const u32;
+            let idx = XHCI_ERDP_INDEX;
+            let cycle = XHCI_EVENT_CYCLE;
+            if idx < XHCI_EVENT_RING_SIZE {
+                let dword3 = core::ptr::read_volatile(ring_base.add((idx as usize) * 4 + 3));
+                if (dword3 & 1) != cycle {
+                    return 0;
+                }
+            }
+        }
+        let irq_flags = irq_save_disable();
+        if XHCI_IRQ_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            irq_restore(irq_flags);
+            return _regs as u64;
+        }
         let cap_len = XHCI_CAP_LENGTH;
 
-        // 1. Clear USBSTS.EINT
+        // 1. Check open-bus (surprise removal) and clear USBSTS.EINT
         let usbsts_addr = (base + cap_len + USBSTS_OFFSET) as *mut u32;
+        let usbsts_val = core::ptr::read_volatile(usbsts_addr);
+        if usbsts_val == 0xFFFF_FFFF {
+            XHCI_IRQ_LOCK.store(false, Ordering::Release);
+            irq_restore(irq_flags);
+            return _regs as u64;
+        }
         core::ptr::write_volatile(usbsts_addr, USBSTS_EINT);
 
         // 2. Get runtime/interrupter base
         let rtsoff = core::ptr::read_volatile((base + RTSOFF_CAP_OFFSET) as *const u32) & !0x1F;
         let interrupter_base = base + rtsoff as usize + INTERRUPTER0_OFFSET;
 
-        // 3. Clear IMAN.IP
+        // 3. Clear IMAN.IP (preserving IE)
         let iman_addr = (interrupter_base + IMAN_OFFSET) as *mut u32;
         core::ptr::write_volatile(iman_addr, IMAN_IP | IMAN_IE);
 
@@ -2568,6 +2901,8 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
             if trb_cycle != cycle {
                 break;
             }
+            // Memory barrier between observing valid Cycle Bit and reading event TRB fields
+            dma_rmb();
 
             let trb_type = (dword3 >> 10) & 0x3F;
 
@@ -2577,8 +2912,8 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
                 let slot_id = (dword3 >> 24) & 0xFF;
                 let comp_code = (dword2 >> 24) & 0xFF;
 
-                core::ptr::write_volatile(&mut XHCI_LAST_CMD_CODE, comp_code);
-                core::ptr::write_volatile(&mut XHCI_LAST_CMD_SLOT, slot_id);
+                core::ptr::write_volatile(&raw mut XHCI_LAST_CMD_CODE, comp_code);
+                core::ptr::write_volatile(&raw mut XHCI_LAST_CMD_SLOT, slot_id);
 
                 print_serial(b"RUST xHCI ISR: Cmd Complete. Code: \0".as_ptr());
                 let mut buf = [0u8; 16];
@@ -2588,11 +2923,11 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
                 print_serial(b"\n\0".as_ptr());
 
                 if comp_code == 1 {
-                    core::ptr::write_volatile(&mut XHCI_LAST_SLOT_ID, slot_id);
+                    core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, slot_id);
                 } else {
-                    core::ptr::write_volatile(&mut XHCI_LAST_SLOT_ID, 255);
+                    core::ptr::write_volatile(&raw mut XHCI_LAST_SLOT_ID, 255);
                     format_cmd_fail_msg(comp_code);
-                    set_xhci_debug_msg(XHCI_CMD_MSG.as_ptr());
+                    set_xhci_debug_msg((&raw const XHCI_CMD_MSG) as *const u8);
                 }
             }
             // Transfer Event (Type 32)
@@ -2622,13 +2957,26 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
                     }
                 }
 
-                // Check if this is from the keyboard interrupt endpoint
-                if slot_id == core::ptr::read_volatile(&raw const XHCI_KB_SLOT) && ep_id == core::ptr::read_volatile(&raw const XHCI_KB_DCI) && core::ptr::read_volatile(&raw const XHCI_KB_HID_BUF) != 0 {
+                // Check if this is from any active keyboard interrupt endpoint
+                for k in 0..MAX_XHCI_KEYBOARDS {
+                    if slot_id == core::ptr::read_volatile(&raw const XHCI_KEYBOARDS[k].slot_id)
+                        && ep_id == core::ptr::read_volatile(&raw const XHCI_KEYBOARDS[k].dci)
+                        && core::ptr::read_volatile(&raw const XHCI_KEYBOARDS[k].hid_buf) != 0
+                    {
+                        if comp_code == 1 || comp_code == 13 {
+                            process_hid_keyboard_report(k);
+                        }
+                        queue_keyboard_transfer(k);
+                    }
+                }
+
+                // Check if this is from the mouse interrupt endpoint
+                if slot_id == core::ptr::read_volatile(&raw const XHCI_MOUSE_SLOT) && ep_id == core::ptr::read_volatile(&raw const XHCI_MOUSE_DCI) && core::ptr::read_volatile(&raw const XHCI_MOUSE_HID_BUF) != 0 {
                     if comp_code == 1 || comp_code == 13 {
-                        process_hid_keyboard_report();
+                        process_hid_mouse_report();
                     }
                     // Re-queue the next transfer
-                    queue_keyboard_transfer();
+                    queue_mouse_transfer();
                 }
 
                 // Check if this is from MTP Bulk endpoints
@@ -2671,6 +3019,7 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
             }
             // Port Status Change Event (Type 34)
             else if trb_type == 34 {
+                XHCI_HOTPLUG_PENDING.store(true, Ordering::Release);
                 print_serial(b"RUST xHCI ISR: Port Status Change Event\n\0".as_ptr());
             }
 
@@ -2688,17 +3037,23 @@ pub extern "C" fn rust_xhci_handle_irq(_regs: *const core::ffi::c_void) -> u64 {
         XHCI_ERDP_INDEX = idx;
         XHCI_EVENT_CYCLE = cycle;
 
+        dma_wmb();
         let new_erdp = XHCI_EVENT_RING_PHYS + (idx as u64) * 16;
         let erdp_addr = (interrupter_base + ERDP_OFFSET) as *mut u64;
         core::ptr::write_volatile(erdp_addr, new_erdp | (1 << 3));
+
+        XHCI_IRQ_LOCK.store(false, Ordering::Release);
+        irq_restore(irq_flags);
     }
 
     _regs as u64
 }
 
-unsafe fn process_hid_keyboard_report() {
+unsafe fn process_hid_keyboard_report(kb_idx: usize) {
+    if kb_idx >= MAX_XHCI_KEYBOARDS { return; }
     XHCI_KB_REPORTS = XHCI_KB_REPORTS.wrapping_add(1);
-    let buf = XHCI_KB_HID_BUF as *const u8;
+    let buf = XHCI_KEYBOARDS[kb_idx].hid_buf as *const u8;
+    if buf.is_null() { return; }
 
     // Boot keyboard report format (8 bytes):
     // Byte 0: Modifier keys (bitfield)
@@ -2706,7 +3061,7 @@ unsafe fn process_hid_keyboard_report() {
     // Bytes 2-7: Key codes (up to 6 simultaneous keys)
 
     let modifiers = core::ptr::read_volatile(buf);
-    let prev_modifiers = XHCI_KB_PREV_MODS;
+    let prev_modifiers = XHCI_KEYBOARDS[kb_idx].prev_mods;
 
     // Process modifier changes
     for bit in 0..8u8 {
@@ -2722,7 +3077,7 @@ unsafe fn process_hid_keyboard_report() {
             receive_keyboard_byte(ps2_code | 0x80);
         }
     }
-    XHCI_KB_PREV_MODS = modifiers;
+    XHCI_KEYBOARDS[kb_idx].prev_mods = modifiers;
 
     // Detect newly pressed keys
     let mut current_keys = [0u8; 6];
@@ -2732,7 +3087,7 @@ unsafe fn process_hid_keyboard_report() {
 
     // Keys released: were in prev but not in current
     for p in 0..6 {
-        let prev_key = XHCI_KB_PREV_KEYS[p];
+        let prev_key = XHCI_KEYBOARDS[kb_idx].prev_keys[p];
         if prev_key == 0 { continue; }
         let mut still_pressed = false;
         for c in 0..6 {
@@ -2755,7 +3110,7 @@ unsafe fn process_hid_keyboard_report() {
         if cur_key == 0 { continue; }
         let mut was_pressed = false;
         for p in 0..6 {
-            if XHCI_KB_PREV_KEYS[p] == cur_key {
+            if XHCI_KEYBOARDS[kb_idx].prev_keys[p] == cur_key {
                 was_pressed = true;
                 break;
             }
@@ -2768,8 +3123,101 @@ unsafe fn process_hid_keyboard_report() {
         }
     }
 
-    XHCI_KB_PREV_KEYS = current_keys;
+    XHCI_KEYBOARDS[kb_idx].prev_keys = current_keys;
 }
 
-static mut XHCI_KB_PREV_MODS: u8 = 0;
+extern "C" {
+    fn mouse_feed_event(dx: i32, dy: i32, buttons: i32, scroll: i32);
+}
+
+unsafe fn process_hid_mouse_report() {
+    let buf = XHCI_MOUSE_HID_BUF as *const u8;
+    if buf.is_null() { return; }
+
+    let pkt_len = if XHCI_MOUSE_MAX_PKT > 0 && XHCI_MOUSE_MAX_PKT <= 64 {
+        XHCI_MOUSE_MAX_PKT as usize
+    } else {
+        8
+    };
+    let mut local_pkt = [0u8; 64];
+    for i in 0..pkt_len {
+        local_pkt[i] = core::ptr::read_volatile(buf.add(i));
+    }
+
+    // Primary path: use parsed HID Report Descriptor (handles 8/12/16-bit deltas & Report IDs)
+    if let Some((dx, dy, btns, scroll)) = decode_mouse_packet(&*(&raw const XHCI_MOUSE_PROFILE), &local_pkt[..pkt_len]) {
+        mouse_feed_event(dx, dy, btns, scroll);
+        return;
+    }
+
+    let b0 = local_pkt[0];
+    let b1 = local_pkt[1];
+    let b2 = local_pkt[2];
+    let b3 = local_pkt[3];
+    let b4 = local_pkt[4];
+
+    // Handle both Standard Boot Protocol (Byte 0 = Buttons, Byte 1 = X, Byte 2 = Y)
+    // and Report-ID prefixed reports (Byte 0 = Report ID, Byte 1 = Buttons, Byte 2 = X, Byte 3 = Y)
+    let (buttons, dx, dy, scroll) = if (b0 == 1 || b0 == 2) && (b1 & 0xF8) == 0 && (b2 != 0 || b3 != 0 || b4 != 0 || b1 != 0) {
+        let btns = (b1 & 0x07) as i32;
+        let x = b2 as i8 as i32;
+        let y = b3 as i8 as i32;
+        let s = b4 as i8 as i32;
+        (btns, x, y, s)
+    } else {
+        let btns = (b0 & 0x07) as i32;
+        let x = b1 as i8 as i32;
+        let y = b2 as i8 as i32;
+        let s = b3 as i8 as i32;
+        (btns, x, y, s)
+    };
+
+    mouse_feed_event(dx, dy, buttons, scroll);
+}
+
+#[no_mangle]
+pub extern "C" fn rust_xhci_shutdown() {
+    unsafe {
+        if XHCI_OPS_BASE == 0 {
+            return;
+        }
+        let usbcmd_ptr = XHCI_OPS_BASE as *mut u32;
+        let usbsts_ptr = (XHCI_OPS_BASE + 0x04) as *const u32;
+
+        let cmd = core::ptr::read_volatile(usbcmd_ptr);
+        if cmd == 0xFFFF_FFFF {
+            return;
+        }
+        // Clear Run/Stop (bit 0) and Interrupter Enable (bit 2)
+        core::ptr::write_volatile(usbcmd_ptr, cmd & !((1 << 0) | (1 << 2)));
+
+        let t0 = now_ticks();
+        let tsc0 = rdtsc();
+        while (core::ptr::read_volatile(usbsts_ptr) & (1 << 0)) == 0 {
+            if ticks_elapsed_since(t0) >= TICKS_500MS || tsc_ms_elapsed(tsc0) >= 500 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        XHCI_OPS_BASE = 0;
+        print_serial(b"RUST xHCI: Clean shutdown complete\n\0".as_ptr());
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_xhci_poll_hotplug_if_pending() {
+    if !XHCI_HOTPLUG_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if XHCI_HOTPLUG_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    unsafe {
+        let _ = rust_xhci_poll_hotplug();
+    }
+    XHCI_HOTPLUG_LOCK.store(false, Ordering::Release);
+}
 

@@ -205,6 +205,11 @@ uint64_t irq_handler(registers_t *regs) {
   }
   outb(0x20, 0x20); // Master
 
+  if ((regs->cs & 3) == 3) {
+    extern void do_signal(registers_t *regs);
+    do_signal(regs);
+  }
+
   return ret_esp;
 }
 

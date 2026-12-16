@@ -1,6 +1,6 @@
 #include "wav.h"
 #include "../kernel/string.h"
-#include "es1370.h"
+#include "sound/audio.h"
 
 
 extern void print_serial(const char *str);
@@ -73,7 +73,7 @@ int wav_play(const uint8_t *data, uint32_t size) {
   print_serial(" bytes\n");
 
   // Play via ES1370
-  es1370_play_pcm(pcm_data, pcm_size, hdr->sample_rate, hdr->bits_per_sample,
-                  hdr->num_channels);
+  audio_play_pcm(pcm_data, pcm_size, hdr->sample_rate, hdr->bits_per_sample,
+                 hdr->num_channels);
   return 0;
 }

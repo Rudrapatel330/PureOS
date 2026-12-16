@@ -1,5 +1,6 @@
 #define PL_MPEG_IMPLEMENTATION
 #include "video_dev.h"
+#include "video_h264.h"
 #include "../fs/vfs.h"
 #include "../kernel/heap.h"
 #include "../lib/pl_mpeg.h"
@@ -8,7 +9,15 @@ extern void print_serial(const char *str);
 
 int video_init() { return 1; }
 
+/* Auto-detect file format and open with appropriate decoder */
 video_ctx_t *video_open(const char *path) {
+  /* Check if this is an MP4/H.264 file */
+  if (video_is_mp4(path)) {
+    print_serial("VIDEO: Detected MP4 format, using H.264 decoder\n");
+    return video_h264_open(path);
+  }
+
+  /* Default: MPEG-1 decoder (original code) */
   print_serial("VIDEO: Opening ");
   print_serial(path);
   print_serial("\n");
@@ -49,6 +58,7 @@ video_ctx_t *video_open(const char *path) {
   ctx->buffer = buf;
   ctx->size = size;
   ctx->is_playing = 0;
+  ctx->decoder_type = VIDEO_TYPE_MPEG1;
 
   plm_t *plm = plm_create_with_memory(buf, size, 0);
   if (!plm) {
@@ -75,9 +85,17 @@ video_ctx_t *video_open(const char *path) {
   return ctx;
 }
 
+/* Close video - dispatches to correct decoder */
 void video_close(video_ctx_t *ctx) {
   if (!ctx)
     return;
+
+  if (ctx->decoder_type == VIDEO_TYPE_H264) {
+    video_h264_close(ctx);
+    return;
+  }
+
+  /* MPEG-1 cleanup */
   if (ctx->plm)
     plm_destroy((plm_t *)ctx->plm);
   if (ctx->buffer)
@@ -87,10 +105,16 @@ void video_close(video_ctx_t *ctx) {
   kfree(ctx);
 }
 
+/* Decode next frame - dispatches to correct decoder */
 int video_decode_frame(video_ctx_t *ctx) {
   if (!ctx || !ctx->plm)
     return -1;
 
+  if (ctx->decoder_type == VIDEO_TYPE_H264) {
+    return video_h264_decode_frame(ctx);
+  }
+
+  /* MPEG-1 decoding */
   plm_frame_t *frame = plm_decode_video((plm_t *)ctx->plm);
   if (!frame) {
     return 0; // EOF or skip

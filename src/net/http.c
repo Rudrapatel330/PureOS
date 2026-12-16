@@ -2,10 +2,11 @@
 #include "../kernel/string.h"
 #include "net.h"
 
-extern void print_serial(const char *);
-extern uint32_t get_timer_ticks(void);
+#include "tls12.h"
+#include "adblock.h"
 
-volatile int http_download_progress = 0;
+int http_download_progress = 0;
+int http_download_total = 0;
 
 // Parse URL into host and path
 // format: "http://host/path?query" or "host/path?query"
@@ -144,7 +145,7 @@ static uint32_t ip_string_to_uint32(const char *ip_str) {
 int http_get(const char *url, char *response, int max_len) {
   http_download_progress = 0;
   char host[128];
-  char path[256];
+  char path[1024];
   int use_proxy = HTTP_PROXY_ENABLED;
   uint32_t proxy_ip = 0;
 
@@ -169,6 +170,14 @@ int http_get(const char *url, char *response, int max_len) {
   if (!parse_url(url, host, sizeof(host), path, sizeof(path))) {
     print_serial("HTTP: Invalid URL\n");
     return -1;
+  }
+
+  // Ad/Tracker filter
+  if (is_ad_tracker_domain(host)) {
+    print_serial("ADBLOCK: Blocked HTTP request to tracker: ");
+    print_serial(host);
+    print_serial("\n");
+    return -403;
   }
 
   print_serial("HTTP: Connecting to ");
@@ -231,8 +240,6 @@ int http_get(const char *url, char *response, int max_len) {
   if (conn_res == 1) {
     uint32_t start_conn = get_timer_ticks();
     while ((conn_res = tcp_check_connect(conn)) == 1) {
-      extern void kernel_poll_events(void);
-      kernel_poll_events();
       __asm__ volatile("int $49");
       if (get_timer_ticks() - start_conn > 5000) { conn_res = -1; break; }
     }
@@ -244,7 +251,7 @@ int http_get(const char *url, char *response, int max_len) {
   }
 
   // Build HTTP request
-  char request[1024];
+  char request[2048];
   int rlen = 0;
 
   if (use_proxy) {
@@ -307,6 +314,12 @@ int http_get(const char *url, char *response, int max_len) {
     total += n;
     start_recv = get_timer_ticks();
     http_download_progress = total;
+    static int recv_counter = 0;
+    if ((++recv_counter & 0x07) == 0) {
+      extern void kernel_poll_events(void);
+      kernel_poll_events();
+      __asm__ volatile("int $49");
+    }
   }
   response[total] = 0;
 
@@ -458,11 +471,30 @@ int http_get(const char *url, char *response, int max_len) {
 int https_get(const char *url, char *response, int max_len) {
   http_download_progress = 0;
   char host[128];
-  char path[256];
+  char path[1024];
 
   if (!parse_url(url, host, sizeof(host), path, sizeof(path))) {
     print_serial("HTTPS: Invalid URL\n");
     return -1;
+  }
+
+  // Ad/Tracker filter
+  if (is_ad_tracker_domain(host)) {
+    print_serial("ADBLOCK: Blocked HTTPS request to tracker: ");
+    print_serial(host);
+    print_serial("\n");
+    return -403;
+  }
+
+  uint16_t target_port = 443;
+  char *colon = strchr(host, ':');
+  if (colon) {
+    *colon = 0;
+    int pt = 0;
+    for (char *c = colon + 1; *c >= '0' && *c <= '9'; c++) {
+      pt = pt * 10 + (*c - '0');
+    }
+    if (pt > 0) target_port = (uint16_t)pt;
   }
 
   print_serial("HTTPS: Connecting to ");
@@ -498,7 +530,7 @@ int https_get(const char *url, char *response, int max_len) {
     print_serial("HTTPS: Out of memory for connection\n");
     return -1;
   }
-  int conn_res = tls_connect(conn, ip, 443, host);
+  int conn_res = tls_connect(conn, ip, target_port, host);
   if (conn_res != 0) {
     print_serial("HTTPS: TLS connect failed\n");
     tls_close(conn);
@@ -506,7 +538,7 @@ int https_get(const char *url, char *response, int max_len) {
     return conn_res;
   }
 
-  char request[1024];
+  char request[2048];
   int rlen = 0;
 
   strcpy(request, "GET ");
@@ -769,8 +801,6 @@ int http_post(const char *url, const char *post_data, int post_len,
       uint32_t start_conn = get_timer_ticks();
       int res = 1;
       while ((res = tcp_check_connect(conn)) == 1) {
-        extern void kernel_poll_events(void);
-        kernel_poll_events();
         __asm__ volatile("int $49");
         if (get_timer_ticks() - start_conn > 5000) break;
       }
@@ -795,12 +825,11 @@ int http_post(const char *url, const char *post_data, int post_len,
       if (n < 0) break;
       if (n == 0) {
         if (get_timer_ticks() - start_recv > 10000) break;
-        extern void kernel_poll_events(void);
-        kernel_poll_events();
         __asm__ volatile("int $49");
         continue;
       }
       total += n;
+      http_download_progress = total;
       start_recv = get_timer_ticks();
     }
     response[total] = 0;

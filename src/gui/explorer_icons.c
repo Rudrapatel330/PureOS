@@ -42,6 +42,52 @@ void draw_bitmap_argb(window_t *win, int x, int y, int w, int h, const uint32_t 
     }
 }
 
+// Scaled alpha-blended ARGB drawing
+void draw_bitmap_argb_scaled(window_t *win, int x, int y, int dst_w, int dst_h, int src_w, int src_h, const uint32_t *data) {
+    if (!win || !win->surface || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 || !data) return;
+    
+    for (int j = 0; j < dst_h; j++) {
+        int py = y + j;
+        if (py < 0 || py >= win->surface_h) continue;
+        
+        int sy = (j * src_h) / dst_h;
+        int src_row = sy * src_w;
+        int dst_row = py * win->surface_w;
+        
+        for (int i = 0; i < dst_w; i++) {
+            int px = x + i;
+            if (px < 0 || px >= win->surface_w) continue;
+            
+            int sx = (i * src_w) / dst_w;
+            uint32_t pixel = data[src_row + sx];
+            uint8_t a = (pixel >> 24) & 0xFF;
+            
+            if (a == 0) continue; // Fully transparent
+            
+            if (a == 255) {
+                // Fully opaque
+                win->surface[dst_row + px] = pixel;
+            } else {
+                // Alpha blend
+                uint32_t bg = win->surface[dst_row + px];
+                uint8_t br = (bg >> 16) & 0xFF;
+                uint8_t bg_g = (bg >> 8) & 0xFF;
+                uint8_t bb = bg & 0xFF;
+                
+                uint8_t fr = (pixel >> 16) & 0xFF;
+                uint8_t fg = (pixel >> 8) & 0xFF;
+                uint8_t fb = pixel & 0xFF;
+                
+                uint8_t r = (fr * a + br * (255 - a)) / 255;
+                uint8_t g = (fg * a + bg_g * (255 - a)) / 255;
+                uint8_t b = (fb * a + bb * (255 - a)) / 255;
+                
+                win->surface[dst_row + px] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
 const uint32_t icon_folder_48[2304] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,

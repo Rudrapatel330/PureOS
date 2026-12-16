@@ -70,6 +70,16 @@ _binary_DroidSansFallback_ttf_start:
 _binary_DroidSansFallback_ttf_end:
 _binary_DroidSansFallback_ttf_size: dq 0
 
+global _binary_fa_solid_ttf
+global _binary_fa_solid_ttf_start
+global _binary_fa_solid_ttf_end
+global _binary_fa_solid_ttf_size
+_binary_fa_solid_ttf:
+_binary_fa_solid_ttf_start:
+    incbin "mupdf/resources/fonts/fa-solid-900.ttf"
+_binary_fa_solid_ttf_end:
+_binary_fa_solid_ttf_size: dq _binary_fa_solid_ttf_end - _binary_fa_solid_ttf_start
+
 global _binary_browser_font_otf
 global _binary_browser_font_otf_start
 global _binary_browser_font_otf_end

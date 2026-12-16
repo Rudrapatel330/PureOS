@@ -7,8 +7,13 @@
 #include <stddef.h>
 
 // Heap Configuration
-#define HEAP_START 0x4000000 // Start at 64MB (Safe for 34MB+ kernel)
-#define HEAP_SIZE 0x1C000000 // 448MB Size (Safe for VMs, ends at 464MB)
+#define HEAP_START_DEFAULT 0x4000000 // Start at 64MB (Safe for 34MB+ kernel)
+#define HEAP_SIZE_DEFAULT 0x1C000000 // 448MB Size (Safe for VMs, ends at 464MB)
+
+extern uint64_t mem_heap_start;
+extern uint64_t mem_heap_size;
+#define HEAP_START mem_heap_start
+#define HEAP_SIZE mem_heap_size
 #define MIN_BLOCK_SIZE 16    // Alignment
 
 // Magic numbers for corruption detection

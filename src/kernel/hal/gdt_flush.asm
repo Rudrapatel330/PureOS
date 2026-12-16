@@ -10,8 +10,6 @@ gdt_flush:
     mov ax, 0x10        ; Data segment selector (Offset 0x10 = 16 bytes = 2nd entry)
     mov ds, ax
     mov es, ax
-    mov fs, ax
-    mov gs, ax
     mov ss, ax
     
     ; Far jump to reload CS in 64-bit mode

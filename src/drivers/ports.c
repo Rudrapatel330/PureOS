@@ -67,10 +67,13 @@ void write_serial(char c) {
   // Bochs Debug Port 0xE9 (Writes directly to emulator console/log)
   outb(0xE9, c);
 
-  // COM1 Output (Wait for transmit empty)
-  while ((inb(PORT_COM1 + 5) & 0x20) == 0)
+  // COM1 Output (Wait for transmit empty with timeout)
+  uint32_t timeout = 100000;
+  while ((inb(PORT_COM1 + 5) & 0x20) == 0 && --timeout > 0)
     ;
-  outb(PORT_COM1, c);
+  if (timeout > 0) {
+    outb(PORT_COM1, c);
+  }
 }
 
 void print_serial(const char *str) {

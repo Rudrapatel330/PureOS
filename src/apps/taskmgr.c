@@ -5,6 +5,8 @@
 #include "../kernel/theme.h"
 #include "../kernel/window.h"
 
+extern void compositor_invalidate_rect(int x, int y, int w, int h);
+
 static window_t *taskmgr_win = 0;
 static int tm_scroll_offset = 0;
 
@@ -140,12 +142,15 @@ void taskmgr_on_scroll(void *w, int direction) {
     tm_scroll_offset = max_scroll;
 
   win->needs_redraw = 1;
-  extern int ui_dirty;
-  ui_dirty = 1;
+  compositor_invalidate_rect(win->x, win->y, win->width, win->height);
 }
 
 void taskmgr_handle_mouse(window_t *win, int mx, int my, int buttons) {
-  if (!(buttons & 1))
+  static int prev_tm_btn = 0;
+  int is_click = (buttons & 1) && !(prev_tm_btn & 1);
+  prev_tm_btn = buttons;
+
+  if (!is_click)
     return;
   int rx = mx;
   int ry = my;
@@ -196,6 +201,7 @@ void taskmgr_init() {
   taskmgr_win = winmgr_create_window(-1, -1, 500, 600, "Activity Monitor");
   if (!taskmgr_win)
     return;
+  winmgr_set_window_size_limits(taskmgr_win, 440, 360, 0, 0);
 
   taskmgr_win->draw = (void (*)(void *))taskmgr_draw;
   taskmgr_win->on_mouse = (void (*)(void *, int, int, int))taskmgr_handle_mouse;

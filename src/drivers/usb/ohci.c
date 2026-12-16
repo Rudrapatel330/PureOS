@@ -1,8 +1,11 @@
 #include "ohci.h"
 #include "../../kernel/heap.h"
+#include "../../kernel/spinlock.h"
 #include "../../kernel/string.h"
 #include "../ports.h"
 #include "usb.h"
+
+static spinlock_irq_t ohci_ctrl_lock = {{0}, 0};
 
 extern void print_serial(const char *str);
 extern void k_itoa(int n, char *s);
@@ -57,7 +60,7 @@ static inline uint32_t oh_read(uintptr_t base, uint32_t reg) {
 }
 
 void ohci_init(uintptr_t base_addr) {
-    if (num_controllers >= 4) return;
+    if (!base_addr || num_controllers >= 4) return;
     print_serial("USB: Initializing OHCI Controller at 0x");
     char hbuf[16];
     k_itoa_hex((uint32_t)base_addr, hbuf);
@@ -69,6 +72,10 @@ void ohci_init(uintptr_t base_addr) {
 
     // 1. Reset Controller
     uint32_t rev = oh_read(base_addr, OH_REVISION);
+    if (rev == 0xFFFFFFFFU) {
+        print_serial("OHCI: Open bus (0xFFFFFFFF), aborting.\n");
+        return;
+    }
     uint32_t desc_a = oh_read(base_addr, OH_RH_DESCRIPTOR_A);
     print_serial("OHCI: Revision: 0x");
     k_itoa_hex(rev, hbuf);
@@ -90,15 +97,17 @@ void ohci_init(uintptr_t base_addr) {
     }
 
     // 2. Allocate HCCA (256-byte aligned)
-    uint32_t h_phys;
+    uint32_t h_phys = 0;
     hc->hcca = (ohci_hcca_t *)kmalloc_ap(256, &h_phys);
+    if (!hc->hcca || h_phys == 0) return;
     hc->hcca_phys = h_phys;
     memset(hc->hcca, 0, 256);
     oh_write(base_addr, OH_HCCA, h_phys);
 
     // 3. Setup Default Control ED
-    uint32_t ed_phys;
+    uint32_t ed_phys = 0;
     hc->ctrl_ed = (ohci_ed_t *)kmalloc_ap(sizeof(ohci_ed_t), &ed_phys);
+    if (!hc->ctrl_ed || ed_phys == 0) return;
     hc->ctrl_ed_phys = ed_phys;
     memset(hc->ctrl_ed, 0, sizeof(ohci_ed_t));
     hc->ctrl_ed->flags = (1 << 13); // Skip bit? No, we'll set it when active
@@ -149,15 +158,17 @@ void ohci_init(uintptr_t base_addr) {
 }
 
 static int ohci_start_isochronous_in(usb_device_t *dev, uint8_t endpoint, void *buffer, uint16_t length, void (*callback)(uint8_t *, int)) {
+    if (!dev || !dev->hcd) return -1;
     ohci_controller_t *hc = (ohci_controller_t *)ohci_hcd.data;
     if (!hc) return -1;
-    (void)callback;
+    (void)buffer;
     
     print_serial("OHCI: Starting Isochronous IN...\n");
     
     hc->iso_cb = callback;
     
     hc->iso_ed = (ohci_ed_t *)kmalloc_ap(sizeof(ohci_ed_t), &hc->iso_ed_phys);
+    if (!hc->iso_ed || hc->iso_ed_phys == 0) return -1;
     memset(hc->iso_ed, 0, sizeof(ohci_ed_t));
     
     uint32_t ep_num = endpoint & 0x0F;
@@ -173,9 +184,11 @@ static int ohci_start_isochronous_in(usb_device_t *dev, uint8_t endpoint, void *
                         ((mps & 0x7FF) << 16);
                         
     hc->iso_tds = (ohci_iso_td_t *)kmalloc_ap(sizeof(ohci_iso_td_t) * 4, &hc->iso_tds_phys);
+    if (!hc->iso_tds || hc->iso_tds_phys == 0) return -1;
     memset(hc->iso_tds, 0, sizeof(ohci_iso_td_t) * 4);
     
     hc->iso_dma_buf = kmalloc_ap(4 * 8192, &hc->iso_dma_phys);
+    if (!hc->iso_dma_buf || hc->iso_dma_phys == 0) return -1;
     
     uint16_t start_frame = hc->hcca->frame_number + 10;
     
@@ -216,14 +229,16 @@ static int ohci_start_isochronous_in(usb_device_t *dev, uint8_t endpoint, void *
 }
 
 static int ohci_control_transfer(struct usb_device *dev, usb_setup_packet_t *setup, void *buffer, uint16_t length) {
+    if (!dev || !dev->hcd || !setup || (length > 0 && !buffer)) return -1;
     ohci_controller_t *hc = (ohci_controller_t *)dev->hcd->data;
-    if (!hc) return -1;
+    if (!hc || !hc->ctrl_ed) return -1;
     
     print_serial("OHCI: Control Transfer Starting...\n");
 
     // Allocate 4 TDs (Setup, Data, Status, Dummy)
-    uint32_t tdp;
+    uint32_t tdp = 0;
     ohci_td_t *tds = (ohci_td_t *)kmalloc_ap(sizeof(ohci_td_t) * 4, &tdp);
+    if (!tds || tdp == 0) return -1;
     memset(tds, 0, sizeof(ohci_td_t) * 4);
 
     // SETUP TD
@@ -250,6 +265,8 @@ static int ohci_control_transfer(struct usb_device *dev, usb_setup_packet_t *set
 
     // Dummy TD is tds[3], initialized to 0
 
+    spinlock_irq_acquire(&ohci_ctrl_lock);
+
     // Setup ED
     hc->ctrl_ed->flags = (dev->address) | ((length > 64 ? 64 : 8) << 16); // MaxPacketSize
     hc->ctrl_ed->head_td = tdp;
@@ -266,25 +283,31 @@ static int ohci_control_transfer(struct usb_device *dev, usb_setup_packet_t *set
         for (volatile int i = 0; i < 100; i++);
     }
 
+    int halted = (hc->ctrl_ed->head_td & 1) != 0;
+    if (halted) {
+        hc->ctrl_ed->head_td &= ~1;
+    }
+    spinlock_irq_release(&ohci_ctrl_lock);
+
     kfree(tds);
     if (timeout <= 0) {
         print_serial("OHCI: Control Transfer TIMEOUT!\n");
         return -1;
     }
-    if (hc->ctrl_ed->head_td & 1) {
+    if (halted) {
         print_serial("OHCI: Control Transfer HALTED (Error)!\n");
-        // Clear halted bit
-        hc->ctrl_ed->head_td &= ~1;
         return -1;
     }
     return 0;
 }
 
 static void ohci_poll_fn(usb_hcd_t *hcd) {
+    if (!hcd) return;
     ohci_controller_t *hc = (ohci_controller_t *)hcd->data;
     if (!hc) return;
 
     uint32_t num_ports = oh_read(hc->base_addr, OH_RH_DESCRIPTOR_A) & 0xFF;
+    if (num_ports > 16) num_ports = 16;
     for (uint32_t i = 0; i < num_ports; i++) {
         uint32_t status = oh_read(hc->base_addr, OH_RH_PORT_STATUS + (i * 4));
         

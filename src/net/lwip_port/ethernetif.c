@@ -9,6 +9,7 @@
 #include "ethernetif.h"
 #include "../../drivers/pcnet.h"
 #include "../../drivers/virtio/virtio_net.h"
+#include "../../drivers/wifi.h"
 
 #define IFNAME0 'e'
 #define IFNAME1 'n'
@@ -31,7 +32,7 @@ static void low_level_init(struct netif *netif) {
 static err_t low_level_output(struct netif *netif, struct pbuf *p) {
     (void)netif;
     struct pbuf *q;
-    uint8_t buffer[1514];
+    uint8_t buffer[2048];
     uint16_t pos = 0;
 
     for (q = p; q != NULL; q = q->next) {
@@ -40,7 +41,9 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p) {
         pos += q->len;
     }
 
-    if (virtio_net_initialized) {
+    if (wifi_is_connected()) {
+        wifi_tx_eth(buffer, pos);
+    } else if (virtio_net_initialized) {
         virtio_net_send(buffer, pos);
     } else {
         pcnet_send(buffer, pos);

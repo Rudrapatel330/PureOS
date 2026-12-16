@@ -85,6 +85,7 @@ struct virtio_gpu_resource_flush {
     uint32_t padding;
 } __attribute__((packed));
 
-void virtio_gpu_init_device(void);
+struct virtio_gpu_pci_info;
+int virtio_gpu_init_device(void *pci_info);
 
 #endif

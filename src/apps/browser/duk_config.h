@@ -83,7 +83,6 @@
 
 // Disable some complex features to ensure compilation
 #define DUK_USE_SIGNAL_MANAGEMENT
-#define DUK_USE_EXEC_TIMEOUT_CHECK
 #define DUK_F_NO_STDINT_H
 #include "../../kernel/heap.h"
 #include "../../kernel/string.h"
@@ -2989,7 +2988,12 @@ typedef struct duk_hthread duk_context;
 #undef DUK_USE_EXEC_INDIRECT_BOUND_CHECK
 #undef DUK_USE_EXEC_PREFER_SIZE
 #define DUK_USE_EXEC_REGCONST_OPTIMIZE
-#undef DUK_USE_EXEC_TIMEOUT_CHECK
+#if defined(__cplusplus)
+extern "C" int js_exec_timeout_check(void *udata);
+#else
+extern int js_exec_timeout_check(void *udata);
+#endif
+#define DUK_USE_EXEC_TIMEOUT_CHECK(udata) js_exec_timeout_check(udata)
 #undef DUK_USE_EXPLICIT_NULL_INIT
 #undef DUK_USE_EXTSTR_FREE
 #undef DUK_USE_EXTSTR_INTERN_CHECK
@@ -3031,7 +3035,8 @@ typedef struct duk_hthread duk_context;
 #define DUK_USE_HTML_COMMENTS
 #define DUK_USE_IDCHAR_FASTPATH
 #undef DUK_USE_INJECT_HEAP_ALLOC_ERROR
-#undef DUK_USE_INTERRUPT_COUNTER
+#define DUK_USE_INTERRUPT_COUNTER
+#define DUK_HTHREAD_INTCTR_DEFAULT 1024L
 #undef DUK_USE_INTERRUPT_DEBUG_FIXUP
 #define DUK_USE_JC
 #define DUK_USE_JSON_BUILTIN

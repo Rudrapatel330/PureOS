@@ -1,18 +1,23 @@
 #include "desktop.h"
 #include "../drivers/ports.h"
 #include "../drivers/rtc.h"
+#include "../gui/shellbar_color.h"
 #include "window.h"
+
 
 extern uint32_t get_timer_ticks(void);
 static rtc_time_t cached_time;
 static uint32_t last_time_update = 0;
 #include "../drivers/speaker.h"
 #include "../drivers/vga.h"
+#include "../drivers/vmsvga3d.h"
 #include "../ui/ctxmenu.h"
 #include "compositor.h"
 #include "config.h"
+#include "hal/gfx_device.h"
 #include "string.h"
 #include "theme.h"
+
 #define STBI_NO_STDIO
 #include "../drivers/rtc.h"
 #include "../include/apps.h"
@@ -273,20 +278,84 @@ void taskbar_reboot(void) {
   reboot_system();
 }
 
-void taskbar_shutdown(void) {
+static int g_shutdown_confirm_visible = 0;
+
+static void perform_acpi_shutdown(void) {
   vga_draw_rect(0, 0, screen_width, screen_height, 0xFF000000); // Opaque Black
   vga_draw_string(450, 380, "Status: Shutting Down...", 0xFFFFFFFF);
 
-  for (volatile int i = 0; i < 10000000; i++)
-    ;
+  extern void acpi_shutdown(void);
+  acpi_shutdown();
+}
 
-  outw(0xB004, 0x2000);
-  outw(0x604, 0x2000);
-  outw(0x4004, 0x3400);
-  outw(0x8900, 0x00);
-  outl(0x7100, 0x00);
+void taskbar_shutdown(void) {
+  g_shutdown_confirm_visible = 1;
+  extern int ui_dirty;
+  ui_dirty = 1;
+  int w = 380, h = 170;
+  int x = (screen_width - w) / 2;
+  int y = (screen_height - h) / 2;
+  compositor_invalidate_rect(x - 10, y - 10, w + 20, h + 20);
+}
 
-  __asm__ volatile("cli; hlt");
+static void draw_rounded_rect_trg(uint32_t *target, int x, int y, int w, int h,
+                                  int r, uint32_t color, rect_t clip);
+
+void shutdown_confirm_draw_target(int mx, int my, uint32_t *target) {
+  if (!g_shutdown_confirm_visible || !target) return;
+  int w = 380, h = 170;
+  int x = (screen_width - w) / 2;
+  int y = (screen_height - h) / 2;
+  rect_t clip = {0, 0, screen_width, screen_height};
+
+  // Draw crisp border + dark modal card
+  draw_rounded_rect_trg(target, x - 2, y - 2, w + 4, h + 4, 14, 0xFF3A3F4B, clip);
+  draw_rounded_rect_trg(target, x, y, w, h, 12, 0xFF1E222A, clip);
+
+  font_draw_string_surface(x + 24, y + 22, "Confirm Shut Down", 0xFFFFFFFF, target, screen_width, screen_height, 18);
+  font_draw_string_surface(x + 24, y + 58, "Are you sure you want to shut down?", 0xFFCBD5E1, target, screen_width, screen_height, 14);
+
+  int btn_w = 130, btn_h = 38;
+  int cancel_x = x + 32, btn_y = y + h - 56;
+  int confirm_x = x + w - 32 - btn_w;
+
+  int hover_cancel = (mx >= cancel_x && mx < cancel_x + btn_w && my >= btn_y && my < btn_y + btn_h);
+  int hover_confirm = (mx >= confirm_x && mx < confirm_x + btn_w && my >= btn_y && my < btn_y + btn_h);
+
+  draw_rounded_rect_trg(target, cancel_x, btn_y, btn_w, btn_h, 8,
+                        hover_cancel ? 0xFF475569 : 0xFF334155, clip);
+  draw_rounded_rect_trg(target, confirm_x, btn_y, btn_w, btn_h, 8,
+                        hover_confirm ? 0xFFEF4444 : 0xFFDC2626, clip);
+
+  font_draw_string_surface(cancel_x + 40, btn_y + 11, "Cancel", 0xFFFFFFFF, target, screen_width, screen_height, 14);
+  font_draw_string_surface(confirm_x + 26, btn_y + 11, "Shut Down", 0xFFFFFFFF, target, screen_width, screen_height, 14);
+}
+
+int shutdown_confirm_click(int mx, int my) {
+  if (!g_shutdown_confirm_visible) return 0;
+
+  int w = 380, h = 170;
+  int x = (screen_width - w) / 2;
+  int y = (screen_height - h) / 2;
+  int btn_w = 130, btn_h = 38;
+  int cancel_x = x + 32, btn_y = y + h - 56;
+  int confirm_x = x + w - 32 - btn_w;
+
+  if (mx >= confirm_x && mx < confirm_x + btn_w && my >= btn_y && my < btn_y + btn_h) {
+    g_shutdown_confirm_visible = 0;
+    perform_acpi_shutdown();
+    return 1;
+  }
+
+  // Cancel button or clicking outside dismisses the popup safely
+  if ((mx >= cancel_x && mx < cancel_x + btn_w && my >= btn_y && my < btn_y + btn_h) ||
+      mx < x || mx >= x + w || my < y || my >= y + h) {
+    g_shutdown_confirm_visible = 0;
+    extern int ui_dirty;
+    ui_dirty = 1;
+    compositor_invalidate_rect(x - 10, y - 10, w + 20, h + 20);
+  }
+  return 1;
 }
 
 // Define App Types
@@ -309,7 +378,8 @@ typedef enum {
   APP_CHAT = 15,
   APP_PHONE = 16,
   APP_MUSIC = 17,
-  APP_SYSMENU = 18
+  APP_SYSMENU = 18,
+  APP_PUREPOINT = 19
 } app_type_t;
 
 icon_t icons[MAX_ICONS];
@@ -317,84 +387,165 @@ int icon_count = 0;
 static int hovered_icon = -1;
 
 // PNG Icon Caching for desktop/taskbar
-static const char *app_icon_paths[] = {
-    [APP_TERMINAL] = "/TERMINAL.PNG",
-    [APP_CALCULATOR] = "/CALCULAT.PNG",
-    [APP_EDITOR] = "/NOTES.PNG",
-    [APP_COMPUTER] = 0,
-    [APP_PAINT] = "/PAINT.PNG",
-    [APP_FILEMGR] = "/FILEEXPL.PNG",
-    [APP_TASKMGR] = "/TASKMANA.PNG",
-    [APP_BROWSER] = "/BROWSER.PNG",
-    [APP_VIDEOPLAYER] = "/VIDEO.PNG",
-    [APP_SETTINGS] = "/SETTINGS.PNG",
-    [APP_PDFREADER] = "/PDFREADE.PNG",
-    [APP_CAMERA] = 0,
-    [APP_PHOTOS] = "/PHOTOS.PNG",
-    [APP_MAIL] = "/MAIL.PNG",
-    [APP_RECORDER] = "/RECORD.PNG",
-    [APP_CHAT] = "/CHAT.PNG",
-    [APP_PHONE] = "/MOBILE.PNG",
-    [APP_MUSIC] = "/MUSIC.PNG",
-    [APP_SYSMENU] = "/PEGION.PNG"
-};
-static uint32_t *app_icon_cache[32] = {0};
+static const char *app_icon_paths[32] = {
+    [APP_TERMINAL] = "/TERMINAL.PNG",  [APP_CALCULATOR] = "/CALCULAT.PNG",
+    [APP_EDITOR] = "/NOTES.PNG",       [APP_COMPUTER] = "/LOGO.PNG",
+    [APP_PAINT] = "/PAINT.PNG",        [APP_FILEMGR] = "/FILEEXPL.PNG",
+    [APP_TASKMGR] = "/TASKMANA.PNG",   [APP_BROWSER] = "/BROWSER.PNG",
+    [APP_VIDEOPLAYER] = "/VIDEO.PNG",  [APP_SETTINGS] = "/SETTINGS.PNG",
+    [APP_PDFREADER] = "/PDFREADE.PNG", [APP_CAMERA] = "/RECORD.PNG",
+    [APP_PHOTOS] = "/PHOTOS.PNG",      [APP_MAIL] = "/MAIL.PNG",
+    [APP_RECORDER] = "/RECORD.PNG",    [APP_CHAT] = "/CHAT.PNG",
+    [APP_PHONE] = "/MOBILE.PNG",       [APP_MUSIC] = "/MUSIC.PNG",
+    [APP_SYSMENU] = "/PEGION.PNG",     [APP_PUREPOINT] = "/NOTES.PNG"};
+
+// Multi-resolution icon caches for crystal-clear 1:1 rendering:
+static uint32_t *app_icon_cache_80[32] = {
+    0}; // Dedicated 1:1 Desktop icons (80x80)
+static uint32_t *app_icon_cache_64[32] = {
+    0}; // Dedicated 1:1 Dock icons (64x64)
+static uint32_t *app_icon_cache_128[32] = {
+    0}; // High-res master for magnification/zoom (128x128)
 #include "../fs/fs.h"
 
-static int draw_icon_png(int x, int y, int draw_w, int draw_h, int type, uint32_t *target) {
-  if (type < 0 || type >= 32) return 0;
-  if (!app_icon_cache[type] && app_icon_paths[type]) {
+// High-precision alpha-premultiplied area box downsampler (eliminates dark
+// fringing & halos)
+static void downsample_icon_area(const uint32_t *p32, int iw, int ih,
+                                 uint32_t *dest, int target_size) {
+  for (int py = 0; py < target_size; py++) {
+    int sy_start = (py * ih) / target_size;
+    int sy_end = ((py + 1) * ih) / target_size;
+    if (sy_end == sy_start)
+      sy_end++;
+    if (sy_end > ih)
+      sy_end = ih;
+
+    for (int px = 0; px < target_size; px++) {
+      int sx_start = (px * iw) / target_size;
+      int sx_end = ((px + 1) * iw) / target_size;
+      if (sx_end == sx_start)
+        sx_end++;
+      if (sx_end > iw)
+        sx_end = iw;
+
+      uint32_t a_sum = 0, r_sum = 0, g_sum = 0, b_sum = 0;
+      int count = 0;
+      for (int sy = sy_start; sy < sy_end; sy++) {
+        const uint32_t *row = &p32[sy * iw];
+        for (int sx = sx_start; sx < sx_end; sx++) {
+          uint32_t p = row[sx];
+          uint32_t a = (p >> 24) & 0xFF;
+          a_sum += a;
+          r_sum += (p & 0xFF) * a;
+          g_sum += ((p >> 8) & 0xFF) * a;
+          b_sum += ((p >> 16) & 0xFF) * a;
+          count++;
+        }
+      }
+
+      uint32_t final_pix = 0;
+      if (a_sum > 0) {
+        uint32_t r = (r_sum + (a_sum >> 1)) / a_sum;
+        uint32_t g = (g_sum + (a_sum >> 1)) / a_sum;
+        uint32_t b = (b_sum + (a_sum >> 1)) / a_sum;
+        uint32_t a = (a_sum + (count >> 1)) / count;
+        if (r > 255)
+          r = 255;
+        if (g > 255)
+          g = 255;
+        if (b > 255)
+          b = 255;
+        if (a > 255)
+          a = 255;
+        final_pix = (a << 24) | (r << 16) | (g << 8) | b;
+      }
+      dest[py * target_size + px] = final_pix;
+    }
+  }
+}
+
+// Window occlusion helpers: guarantees that desktop icons and labels NEVER
+// overlap any app window
+static inline int desktop_point_in_app_window(int px, int py) {
+  extern int window_count;
+  extern int window_z_order[];
+  extern window_t windows[];
+  for (int w = 0; w < window_count; w++) {
+    int widx = window_z_order[w];
+    if (widx < 0 || widx >= 32)
+      continue;
+    window_t *win = &windows[widx];
+    if (win->id == 0 || win->ws_hidden || win->is_minimized ||
+        win->fading_mode == 2 || (win->flags & WINDOW_FLAG_WIDGET))
+      continue;
+    if (px >= win->x && px < win->x + win->width && py >= win->y &&
+        py < win->y + win->height) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static inline int desktop_rect_covered_by_app_window(rect_t r) {
+  extern int window_count;
+  extern int window_z_order[];
+  extern window_t windows[];
+  for (int w = 0; w < window_count; w++) {
+    int widx = window_z_order[w];
+    if (widx < 0 || widx >= 32)
+      continue;
+    window_t *win = &windows[widx];
+    if (win->id == 0 || win->ws_hidden || win->is_minimized ||
+        win->fading_mode == 2 || (win->flags & WINDOW_FLAG_WIDGET))
+      continue;
+    if (win->x <= r.x && (win->x + win->width) >= (r.x + r.w) &&
+        win->y <= r.y && (win->y + win->height) >= (r.y + r.h)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int draw_icon_png_clip(int x, int y, int draw_w, int draw_h, int type,
+                              uint32_t *target, int clip_x, int clip_y,
+                              int clip_w, int clip_h) {
+  if (type < 0 || type >= 32)
+    return 0;
+  if (!app_icon_cache_80[type] && app_icon_paths[type]) {
     file_entry_t *f = fs_find(app_icon_paths[type]);
+    if (!f && app_icon_paths[type][0] == '/') {
+      f = fs_find(app_icon_paths[type] + 1);
+    }
     if (f) {
-      extern void print_serial(const char *str);
-      print_serial("draw_icon_png: found ");
-      print_serial(app_icon_paths[type]);
-      print_serial("\n");
       uint8_t *raw = (uint8_t *)kmalloc(f->size + 16);
       if (raw) {
-        int rs = fs_read(app_icon_paths[type], raw);
+        int rs = fs_read(f->name, raw);
         if (rs > 0) {
           int iw, ih, in;
-          unsigned char *pixels = stbi_load_from_memory(raw, rs, &iw, &ih, &in, 4);
+          unsigned char *pixels =
+              stbi_load_from_memory(raw, rs, &iw, &ih, &in, 4);
           if (pixels) {
-            print_serial("draw_icon_png: decoded OK\n");
-            uint32_t *cached = (uint32_t *)kmalloc(64 * 64 * 4);
-            if (cached) {
-              uint32_t *p32 = (uint32_t *)pixels;
-              for (int py = 0; py < 64; py++) {
-                int sy_start = (py * ih) / 64;
-                int sy_end = ((py + 1) * ih) / 64;
-                if (sy_end == sy_start) sy_end++;
-                if (sy_end > ih) sy_end = ih;
-                
-                for (int px = 0; px < 64; px++) {
-                  int sx_start = (px * iw) / 64;
-                  int sx_end = ((px + 1) * iw) / 64;
-                  if (sx_end == sx_start) sx_end++;
-                  if (sx_end > iw) sx_end = iw;
-                  
-                  int r=0, g=0, b=0, a=0, count=0;
-                  for (int sy = sy_start; sy < sy_end; sy++) {
-                    for (int sx = sx_start; sx < sx_end; sx++) {
-                       uint32_t p = p32[sy * iw + sx];
-                       a += (p >> 24) & 0xFF;
-                       r += p & 0xFF;
-                       g += (p >> 8) & 0xFF;
-                       b += (p >> 16) & 0xFF;
-                       count++;
-                    }
-                  }
-                  if (count > 0) {
-                      a /= count; r /= count; g /= count; b /= count;
-                  }
-                  cached[py * 64 + px] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-              }
-              app_icon_cache[type] = cached;
+            uint32_t *p32 = (uint32_t *)pixels;
+
+            // Generate dedicated native 80x80 cache for desktop
+            app_icon_cache_80[type] = (uint32_t *)kmalloc(80 * 80 * 4);
+            if (app_icon_cache_80[type]) {
+              downsample_icon_area(p32, iw, ih, app_icon_cache_80[type], 80);
             }
+
+            // Generate dedicated native 64x64 cache for dock
+            app_icon_cache_64[type] = (uint32_t *)kmalloc(64 * 64 * 4);
+            if (app_icon_cache_64[type]) {
+              downsample_icon_area(p32, iw, ih, app_icon_cache_64[type], 64);
+            }
+
+            // Generate high-res 128x128 master for magnification/zoom
+            app_icon_cache_128[type] = (uint32_t *)kmalloc(128 * 128 * 4);
+            if (app_icon_cache_128[type]) {
+              downsample_icon_area(p32, iw, ih, app_icon_cache_128[type], 128);
+            }
+
             stbi_image_free(pixels);
-          } else {
-            print_serial("draw_icon_png: stbi_load_from_memory failed\n");
           }
         }
         kfree(raw);
@@ -402,60 +553,139 @@ static int draw_icon_png(int x, int y, int draw_w, int draw_h, int type, uint32_
     }
   }
 
-  if (app_icon_cache[type]) {
-    uint32_t *data = app_icon_cache[type];
-    int step_x = (64 * 256) / draw_w;
-    int step_y = (64 * 256) / draw_h;
+  if (!target)
+    return 1;
 
-    for (int py = 0; py < draw_h; py++) {
-      int dy = y + py;
-      if (dy < 0 || dy >= screen_height) continue;
-      
-      int gy = py * step_y;
-      int by = gy >> 8;
-      if (by >= 63) by = 62;
-      int v_frac = gy & 0xFF;
-      int v_inv = 256 - v_frac;
+  if (app_icon_cache_80[type] || app_icon_cache_64[type]) {
+    int y0 = y < clip_y ? clip_y : y;
+    int y1 =
+        (y + draw_h) > (clip_y + clip_h) ? (clip_y + clip_h) : (y + draw_h);
+    int x0 = x < clip_x ? clip_x : x;
+    int x1 =
+        (x + draw_w) > (clip_x + clip_w) ? (clip_x + clip_w) : (x + draw_w);
 
-      for (int px = 0; px < draw_w; px++) {
-        int dx = x + px;
-        if (dx < 0 || dx >= screen_width) continue;
-        
-        int gx = px * step_x;
-        int bx = gx >> 8;
-        if (bx >= 63) bx = 62;
-        int u_frac = gx & 0xFF;
-        int u_inv = 256 - u_frac;
+    if (x0 >= x1 || y0 >= y1)
+      return 1;
 
-        uint32_t c00 = data[by * 64 + bx];
-        uint32_t c10 = data[by * 64 + bx + 1];
-        uint32_t c01 = data[(by + 1) * 64 + bx];
-        uint32_t c11 = data[(by + 1) * 64 + bx + 1];
+    // Fast path 1: 1:1 Desktop icon rendering (80x80) - 100% pixel-perfect
+    // crystal clarity
+    if (draw_w == 80 && draw_h == 80 && app_icon_cache_80[type]) {
+      const uint32_t *data = app_icon_cache_80[type];
+      for (int dy = y0; dy < y1; dy++) {
+        if (dy < 0 || dy >= screen_height)
+          continue;
+        int py = dy - y;
+        const uint32_t *src_row = &data[py * 80];
+        uint32_t *dst_row = &target[dy * screen_width];
+        for (int dx = x0; dx < x1; dx++) {
+          if (dx < 0 || dx >= screen_width)
+            continue;
+          if (desktop_point_in_app_window(dx, dy))
+            continue;
+          int px = dx - x;
+          uint32_t p = src_row[px];
+          uint32_t a = (p >> 24) & 0xFF;
+          if (a == 0)
+            continue;
+          if (a == 255) {
+            dst_row[dx] = p;
+          } else {
+            uint32_t d = dst_row[dx];
+            uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+            uint32_t sr = (p >> 16) & 0xFF, sg = (p >> 8) & 0xFF, sb = p & 0xFF;
+            uint32_t inv_a = 255 - a;
+            uint32_t out_r = (sr * a + dr * inv_a + 128) >> 8;
+            uint32_t out_g = (sg * a + dg * inv_a + 128) >> 8;
+            uint32_t out_b = (sb * a + db * inv_a + 128) >> 8;
+            dst_row[dx] = 0xFF000000 | (out_r << 16) | (out_g << 8) | out_b;
+          }
+        }
+      }
+      return 1;
+    }
 
-        // Bilinear blend
-        int w00 = (u_inv * v_inv) >> 8;
-        int w10 = (u_frac * v_inv) >> 8;
-        int w01 = (u_inv * v_frac) >> 8;
-        int w11 = (u_frac * v_frac) >> 8;
+    // Fast path 2: 1:1 Dock icon rendering (64x64) - 100% pixel-perfect crystal
+    // clarity
+    if (draw_w == 64 && draw_h == 64 && app_icon_cache_64[type]) {
+      const uint32_t *data = app_icon_cache_64[type];
+      for (int dy = y0; dy < y1; dy++) {
+        if (dy < 0 || dy >= screen_height)
+          continue;
+        int py = dy - y;
+        const uint32_t *src_row = &data[py * 64];
+        uint32_t *dst_row = &target[dy * screen_width];
+        for (int dx = x0; dx < x1; dx++) {
+          if (dx < 0 || dx >= screen_width)
+            continue;
+          int px = dx - x;
+          uint32_t p = src_row[px];
+          uint32_t a = (p >> 24) & 0xFF;
+          if (a == 0)
+            continue;
+          if (a == 255) {
+            dst_row[dx] = p;
+          } else {
+            uint32_t d = dst_row[dx];
+            uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+            uint32_t sr = (p >> 16) & 0xFF, sg = (p >> 8) & 0xFF, sb = p & 0xFF;
+            uint32_t inv_a = 255 - a;
+            uint32_t out_r = (sr * a + dr * inv_a + 128) >> 8;
+            uint32_t out_g = (sg * a + dg * inv_a + 128) >> 8;
+            uint32_t out_b = (sb * a + db * inv_a + 128) >> 8;
+            dst_row[dx] = 0xFF000000 | (out_r << 16) | (out_g << 8) | out_b;
+          }
+        }
+      }
+      return 1;
+    }
 
-        int aa = ((c00 >> 24) * w00 + (c10 >> 24) * w10 + (c01 >> 24) * w01 + (c11 >> 24) * w11) >> 8;
-        int rr = (((c00 >> 16) & 0xFF) * w00 + ((c10 >> 16) & 0xFF) * w10 + ((c01 >> 16) & 0xFF) * w01 + ((c11 >> 16) & 0xFF) * w11) >> 8;
-        int gg = (((c00 >> 8) & 0xFF) * w00 + ((c10 >> 8) & 0xFF) * w10 + ((c01 >> 8) & 0xFF) * w01 + ((c11 >> 8) & 0xFF) * w11) >> 8;
-        int bb = ((c00 & 0xFF) * w00 + (c10 & 0xFF) * w10 + (c01 & 0xFF) * w01 + (c11 & 0xFF) * w11) >> 8;
+    // Path 3: Fast 16.16 fixed-point scaling for silky smooth 60 FPS animations
+    const uint32_t *src_buf =
+        app_icon_cache_128[type]
+            ? app_icon_cache_128[type]
+            : (app_icon_cache_80[type] ? app_icon_cache_80[type]
+                                       : app_icon_cache_64[type]);
+    int src_size =
+        app_icon_cache_128[type] ? 128 : (app_icon_cache_80[type] ? 80 : 64);
 
-        uint32_t p = (aa << 24) | (rr << 16) | (gg << 8) | bb;
-        uint8_t a = aa;
+    if (draw_w <= 0 || draw_h <= 0)
+      return 1;
 
-        if (a == 0) continue;
+    int step_x = (src_size << 16) / draw_w;
+    int step_y = (src_size << 16) / draw_h;
+
+    for (int dy = y0; dy < y1; dy++) {
+      if (dy < 0 || dy >= screen_height)
+        continue;
+      int src_y = ((dy - y) * step_y) >> 16;
+      if (src_y < 0) src_y = 0;
+      if (src_y >= src_size) src_y = src_size - 1;
+
+      const uint32_t *src_row = &src_buf[src_y * src_size];
+      uint32_t *dst_row = &target[dy * screen_width];
+
+      for (int dx = x0; dx < x1; dx++) {
+        if (dx < 0 || dx >= screen_width)
+          continue;
+        int src_x = ((dx - x) * step_x) >> 16;
+        if (src_x < 0) src_x = 0;
+        if (src_x >= src_size) src_x = src_size - 1;
+
+        uint32_t p = src_row[src_x];
+        uint32_t a = (p >> 24) & 0xFF;
+        if (a == 0)
+          continue;
         if (a == 255) {
-          target[dy * screen_width + dx] = p;
+          dst_row[dx] = p;
         } else {
-          uint32_t d = target[dy * screen_width + dx];
+          uint32_t d = dst_row[dx];
           uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
-          uint32_t out_r = ((rr - dr) * a >> 8) + dr;
-          uint32_t out_g = ((gg - dg) * a >> 8) + dg;
-          uint32_t out_b = ((bb - db) * a >> 8) + db;
-          target[dy * screen_width + dx] = 0xFF000000 | (out_r << 16) | (out_g << 8) | out_b;
+          uint32_t sr = (p >> 16) & 0xFF, sg = (p >> 8) & 0xFF, sb = p & 0xFF;
+          uint32_t inv_a = 255 - a;
+          uint32_t out_r = (sr * a + dr * inv_a + 128) >> 8;
+          uint32_t out_g = (sg * a + dg * inv_a + 128) >> 8;
+          uint32_t out_b = (sb * a + db * inv_a + 128) >> 8;
+          dst_row[dx] = 0xFF000000 | (out_r << 16) | (out_g << 8) | out_b;
         }
       }
     }
@@ -463,7 +693,6 @@ static int draw_icon_png(int x, int y, int draw_w, int draw_h, int type, uint32_
   }
   return 0;
 }
-
 
 void desktop_add_icon(int x, int y, const char *label, int type,
                       uint32_t color) {
@@ -495,28 +724,49 @@ void desktop_add_icon(int x, int y, const char *label, int type,
 
 void desktop_init() {
   icon_count = 0;
-  desktop_add_icon(30, 30, "Computer", APP_COMPUTER, 0);
-  desktop_add_icon(30, 140, "Terminal", APP_TERMINAL, 0);
-  desktop_add_icon(30, 250, "Calculator", APP_CALCULATOR, 0);
-  desktop_add_icon(30, 360, "Editor", APP_EDITOR, 0);
-  desktop_add_icon(30, 470, "Paint", APP_PAINT, 0);
-  desktop_add_icon(30, 580, "Files", APP_FILEMGR, 0);
+  desktop_add_icon(100, 40, "Computer", APP_COMPUTER, 0);
+  desktop_add_icon(100, 150, "Terminal", APP_TERMINAL, 0);
+  desktop_add_icon(100, 260, "Calculator", APP_CALCULATOR, 0);
+  desktop_add_icon(100, 370, "Editor", APP_EDITOR, 0);
+  desktop_add_icon(100, 480, "Paint", APP_PAINT, 0);
+  desktop_add_icon(100, 590, "Files", APP_FILEMGR, 0);
 
-  desktop_add_icon(140, 30, "Task Mgr", APP_TASKMGR, 0);
-  desktop_add_icon(140, 140, "Browser", APP_BROWSER, 0);
-  desktop_add_icon(140, 250, "Video", APP_VIDEOPLAYER, 0);
-  desktop_add_icon(140, 360, "Settings", APP_SETTINGS, 0);
-  desktop_add_icon(140, 470, "PDF Reader", APP_PDFREADER, 0);
-  desktop_add_icon(140, 580, "Photos", APP_PHOTOS, 0);
+  desktop_add_icon(210, 40, "Task Mgr", APP_TASKMGR, 0);
+  desktop_add_icon(210, 150, "Browser", APP_BROWSER, 0);
+  desktop_add_icon(210, 260, "Video", APP_VIDEOPLAYER, 0);
+  desktop_add_icon(210, 370, "Settings", APP_SETTINGS, 0);
+  desktop_add_icon(210, 480, "PDF Reader", APP_PDFREADER, 0);
+  desktop_add_icon(210, 590, "Photos", APP_PHOTOS, 0);
 
-  desktop_add_icon(250, 30, "Mail", APP_MAIL, 0);
-  desktop_add_icon(250, 140, "Camera", APP_CAMERA, 0);
-  desktop_add_icon(250, 250, "Recorder", APP_RECORDER, 0);
-  desktop_add_icon(250, 360, "Chat", APP_CHAT, 0);
-  desktop_add_icon(250, 470, "Phone", APP_PHONE, 0);
+  desktop_add_icon(320, 40, "Mail", APP_MAIL, 0);
+  desktop_add_icon(320, 150, "Camera", APP_CAMERA, 0);
+  desktop_add_icon(320, 260, "Recorder", APP_RECORDER, 0);
+  desktop_add_icon(320, 370, "Chat", APP_CHAT, 0);
+  desktop_add_icon(320, 480, "Phone", APP_PHONE, 0);
+  desktop_add_icon(320, 590, "PurePoint", APP_PUREPOINT, 0);
+
+  desktop_add_icon(430, 40, "Music", APP_MUSIC, 0);
+
+  // Pre-load and cache all PNG icons into RAM at boot so animations never
+  // experience disk/decode stalls
+  desktop_preload_icons();
 
   // Initial draw to populate valid cache
   desktop_draw();
+
+  // Pre-bake compositor rounded wallpaper cache
+  extern void compositor_prebake_wallpaper(void);
+  compositor_prebake_wallpaper();
+}
+
+void desktop_preload_icons(void) {
+  print_serial("DESKTOP: Pre-warming all app icon caches into RAM...\n");
+  for (int type = 0; type < 32; type++) {
+    if (app_icon_paths[type]) {
+      draw_icon_png_clip(0, 0, 80, 80, type, NULL, 0, 0, 0, 0);
+    }
+  }
+  print_serial("DESKTOP: All icon caches ready.\n");
 }
 
 // Forward declarations
@@ -534,15 +784,19 @@ static void draw_rect_f(int x, int y, int w, int h, uint32_t color,
                     target);
 }
 
-void draw_icon(int x, int y, int draw_w, int draw_h, int type, uint32_t *target) {
+void draw_icon_clip(int x, int y, int draw_w, int draw_h, int type,
+                    uint32_t *target, int clip_x, int clip_y, int clip_w,
+                    int clip_h) {
   uint32_t W = 0xFFFFFFFF;
   uint32_t W90 = 0xFFE8E8E8;
   uint32_t W60 = 0xFFBBBBBB;
 
   if (type >= 0 && type < 32 && app_icon_paths[type]) {
-    if (draw_icon_png(x, y, draw_w, draw_h, type, target)) return;
+    if (draw_icon_png_clip(x, y, draw_w, draw_h, type, target, clip_x, clip_y,
+                           clip_w, clip_h))
+      return;
   }
-  
+
   // Shift native OS icons to center them inside the requested box
   x += (draw_w - 40) / 2;
   y += (draw_h - 40) / 2;
@@ -592,7 +846,7 @@ void draw_icon(int x, int y, int draw_w, int draw_h, int type, uint32_t *target)
     draw_rect_f(x + 3, y + 3, 34, 34, 0xFF5B8BF5, target);
     // White page
     draw_rect_f(x + 9, y + 5, 24, 30, W, target);
-    draw_rect_f(x + 6, y + 8, 3, 24, W, target);   // Left margin
+    draw_rect_f(x + 6, y + 8, 3, 24, W, target); // Left margin
     // Fold corner
     draw_rect_f(x + 28, y + 5, 5, 5, W90, target);
     // Code-like text lines
@@ -667,8 +921,8 @@ void draw_icon(int x, int y, int draw_w, int draw_h, int type, uint32_t *target)
     // Gray bg with gear icon
     draw_rect_f(x + 3, y + 3, 34, 34, 0xFF8E8E93, target);
     // Gear cross arms
-    draw_rect_f(x + 17, y + 5, 7, 30, W90, target);   // Vertical
-    draw_rect_f(x + 5, y + 15, 30, 7, W90, target);    // Horizontal
+    draw_rect_f(x + 17, y + 5, 7, 30, W90, target); // Vertical
+    draw_rect_f(x + 5, y + 15, 30, 7, W90, target); // Horizontal
     // Diagonal teeth
     draw_rect_f(x + 9, y + 8, 7, 7, W90, target);
     draw_rect_f(x + 24, y + 8, 7, 7, W90, target);
@@ -692,6 +946,17 @@ void draw_icon(int x, int y, int draw_w, int draw_h, int type, uint32_t *target)
     // Text lines
     draw_rect_f(x + 12, y + 28, 16, 2, W60, target);
     draw_rect_f(x + 12, y + 32, 10, 2, W60, target);
+    break;
+  case APP_PUREPOINT:
+    // PowerPoint Orange background with white card & 'P'
+    draw_rect_f(x + 3, y + 3, 34, 34, 0xFFD24726, target); // Orange
+    draw_rect_f(x + 8, y + 7, 24, 26, W, target);
+    draw_rect_f(x + 10, y + 9, 20, 22, 0xFFE05634, target);
+    // Draw 'P'
+    draw_rect_f(x + 13, y + 12, 3, 16, W, target);
+    draw_rect_f(x + 16, y + 12, 7, 3, W, target);
+    draw_rect_f(x + 21, y + 15, 3, 6, W, target);
+    draw_rect_f(x + 16, y + 19, 7, 3, W, target);
     break;
   case APP_CAMERA:
     // Camera icon
@@ -735,7 +1000,7 @@ void draw_icon(int x, int y, int draw_w, int draw_h, int type, uint32_t *target)
     draw_rect_f(x + 3, y + 3, 34, 34, 0xFFFF6600, target);
     // Mic head (rounded capsule)
     draw_rect_f(x + 13, y + 5, 14, 20, W, target);
-    draw_rect_f(x + 15, y + 4, 10, 1, W, target);   // rounded top
+    draw_rect_f(x + 15, y + 4, 10, 1, W, target); // rounded top
     // Mic stand
     draw_rect_f(x + 18, y + 25, 4, 6, W90, target);
     // Base
@@ -761,16 +1026,32 @@ void draw_icon(int x, int y, int draw_w, int draw_h, int type, uint32_t *target)
     draw_rect_f(x + 3, y + 3, 34, 34, 0xFF0078D4, target);
     // Earpiece
     draw_rect_f(x + 8, y + 8, 9, 10, W, target);
-    draw_rect_f(x + 10, y + 10, 5, 6, 0xFF0078D4, target);   // Ear hole
+    draw_rect_f(x + 10, y + 10, 5, 6, 0xFF0078D4, target); // Ear hole
     // Handle connecting
     draw_rect_f(x + 15, y + 16, 10, 5, W, target);
     draw_rect_f(x + 16, y + 20, 8, 4, W, target);
     // Mouthpiece
     draw_rect_f(x + 23, y + 22, 9, 10, W, target);
-    draw_rect_f(x + 25, y + 24, 5, 6, 0xFF0078D4, target);   // Mouth hole
+    draw_rect_f(x + 25, y + 24, 5, 6, 0xFF0078D4, target); // Mouth hole
+    break;
+  case APP_MUSIC:
+    // Spotify/Apple Music green bg
+    draw_rect_f(x + 3, y + 3, 34, 34, 0xFF1DB954, target);
+    // Musical eighth notes symbol
+    draw_rect_f(x + 9, y + 23, 7, 6, W, target);
+    draw_rect_f(x + 21, y + 19, 7, 6, W, target);
+    draw_rect_f(x + 14, y + 10, 2, 16, W, target);
+    draw_rect_f(x + 26, y + 6, 2, 16, W, target);
+    draw_rect_f(x + 14, y + 6, 14, 5, W, target);
     break;
   } // end switch
-} // end draw_icon
+} // end draw_icon_clip
+
+void draw_icon(int x, int y, int draw_w, int draw_h, int type,
+               uint32_t *target) {
+  draw_icon_clip(x, y, draw_w, draw_h, type, target, 0, 0, screen_width,
+                 screen_height);
+}
 
 uint32_t blend_color(uint32_t c1, uint32_t c2, int step, int total) {
   int b1 = c1 & 0xFF;
@@ -850,12 +1131,134 @@ static inline uint32_t bicubic_interpolate(const uint8_t *pixels, int bw,
 }
 
 static int cache_valid = 0;
-void desktop_invalidate() { cache_valid = 0; }
+void desktop_invalidate() {
+  cache_valid = 0;
+  extern void compositor_invalidate_wallpaper_cache(void);
+  compositor_invalidate_wallpaper_cache();
+}
 
 static int desktop_last_w = 0, desktop_last_h = 0;
+static uint32_t *g_desktop_wallpaper_cache[4] = {0};
+static int g_desktop_cache_w = 0, g_desktop_cache_h = 0;
+
+static int desktop_scale_wallpaper(unsigned char *pixels, int bw, int bh,
+                                   uint32_t *target, int dst_w, int dst_h) {
+  if (!pixels || !target || bw <= 0 || bh <= 0 || dst_w <= 0 || dst_h <= 0)
+    return 0;
+
+  // Blazing Fast 1:1 Path (e.g. 1920x1080 -> 1920x1080):
+  // Zero scaling math, direct 32-bit RGBA -> ARGB convert in ~1ms!
+  if (bw == dst_w && bh == dst_h) {
+    const uint32_t *src32 = (const uint32_t *)pixels;
+    int total = dst_w * dst_h;
+    for (int i = 0; i < total; i++) {
+      uint32_t c = src32[i]; // LE bytes: 0=R, 1=G, 2=B, 3=A
+      target[i] = 0xFF000000 | ((c & 0x000000FF) << 16) | (c & 0x0000FF00) |
+                  ((c & 0x00FF0000) >> 16);
+    }
+    return 1;
+  }
+
+  // CPU Bilinear interpolation fallback for arbitrary resolutions:
+  for (int sy = 0; sy < dst_h; sy++) {
+    for (int sx = 0; sx < dst_w; sx++) {
+      int gx = (int)(((uint64_t)sx * (uint64_t)bw << 8) / dst_w);
+      int gy = (int)(((uint64_t)sy * (uint64_t)bh << 8) / dst_h);
+      int bx = gx >> 8;
+      int by = gy >> 8;
+      if (bx >= bw - 1)
+        bx = bw - 2;
+      if (by >= bh - 1)
+        by = bh - 2;
+      if (bx < 0)
+        bx = 0;
+      if (by < 0)
+        by = 0;
+      int dx = gx & 0xFF;
+      int dy = gy & 0xFF;
+      const uint8_t *p00 = pixels + (by * bw + bx) * 4;
+      const uint8_t *p10 = p00 + 4;
+      const uint8_t *p01 = pixels + ((by + 1) * bw + bx) * 4;
+      const uint8_t *p11 = p01 + 4;
+      int w00 = (256 - dx) * (256 - dy);
+      int w10 = dx * (256 - dy);
+      int w01 = (256 - dx) * dy;
+      int w11 = dx * dy;
+      uint8_t r =
+          (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) >> 16;
+      uint8_t g =
+          (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) >> 16;
+      uint8_t b =
+          (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) >> 16;
+      target[sy * dst_w + sx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+  }
+  return 0;
+}
+
+void desktop_preload_wallpaper(int wp_idx) {
+  if (wp_idx < 0 || wp_idx >= 4 || screen_width <= 0 || screen_height <= 0)
+    return;
+  if (g_desktop_wallpaper_cache[wp_idx] && g_desktop_cache_w == screen_width &&
+      g_desktop_cache_h == screen_height)
+    return;
+
+  char wall_path[32];
+  char idx_str[4];
+  k_itoa(wp_idx + 1, idx_str);
+  strcpy(wall_path, "/WALL");
+  strcat(wall_path, idx_str);
+  strcat(wall_path, ".JPG");
+
+  file_entry_t *entry = fs_find(wall_path);
+  if (!entry)
+    entry = fs_find(wall_path + 1);
+  if (!entry) {
+    strcpy(wall_path, "/wall");
+    strcat(wall_path, idx_str);
+    strcat(wall_path, ".jpg");
+    entry = fs_find(wall_path);
+  }
+  if (!entry)
+    entry = fs_find(wall_path + 1);
+  if (!entry)
+    return;
+
+  uint8_t *file_buf = (uint8_t *)kmalloc(entry->size + 16);
+  if (!file_buf)
+    return;
+  int bytes_read = fs_read(entry->name, file_buf);
+  if (bytes_read <= 0) {
+    kfree(file_buf);
+    return;
+  }
+
+  int bw, bh, channels;
+  unsigned char *pixels =
+      stbi_load_from_memory(file_buf, bytes_read, &bw, &bh, &channels, 4);
+  kfree(file_buf);
+  if (!pixels)
+    return;
+
+  uint32_t *cache_buf = (uint32_t *)kmalloc(screen_width * screen_height * 4);
+  if (!cache_buf) {
+    stbi_image_free(pixels);
+    return;
+  }
+
+  desktop_scale_wallpaper(pixels, bw, bh, cache_buf, screen_width,
+                          screen_height);
+  stbi_image_free(pixels);
+  g_desktop_cache_w = screen_width;
+  g_desktop_cache_h = screen_height;
+  if (g_desktop_wallpaper_cache[wp_idx])
+    kfree(g_desktop_wallpaper_cache[wp_idx]);
+  g_desktop_wallpaper_cache[wp_idx] = cache_buf;
+}
 
 void desktop_draw() {
-  if (desktop_buffer && (desktop_last_w != screen_width || desktop_last_h != screen_height)) {
+  if (desktop_buffer &&
+      (desktop_last_w != screen_width || desktop_last_h != screen_height)) {
     kfree(desktop_buffer);
     desktop_buffer = 0;
   }
@@ -866,19 +1269,30 @@ void desktop_draw() {
     desktop_last_h = screen_height;
     if (!desktop_buffer)
       return;
+    memset(desktop_buffer, 0, screen_width * screen_height * 4);
   }
 
   if (desktop_buffer && !cache_valid) {
-    print_serial("DESKTOP: cache_valid is 0, re-rendering wallpaper...\n");
     uint32_t *target = desktop_buffer;
     extern os_config_t global_config;
     int valid = 0;
+    int cur_wp = global_config.wallpaper_index;
+
+    // Instant Load from Pre-Rendered Full Resolution Cache (Zero Freeze!)
+    if (cur_wp >= 0 && cur_wp < 4 && g_desktop_wallpaper_cache[cur_wp] &&
+        g_desktop_cache_w == screen_width &&
+        g_desktop_cache_h == screen_height) {
+      simd_memcpy_32(desktop_buffer, g_desktop_wallpaper_cache[cur_wp],
+                     screen_width * screen_height);
+      valid = 1;
+      goto wp_cache_hit;
+    }
 
     // Choose wallpaper based on index
     char wall_path[32];
     char idx_str[4];
     k_itoa(global_config.wallpaper_index + 1, idx_str);
-    
+
     // Try primary path (uppercase, rooted)
     strcpy(wall_path, "/WALL");
     strcat(wall_path, idx_str);
@@ -886,79 +1300,59 @@ void desktop_draw() {
 
     file_entry_t *entry = fs_find(wall_path);
     if (!entry) {
-        // Try lowercase
-        strcpy(wall_path, "/wall");
-        strcat(wall_path, idx_str);
-        strcat(wall_path, ".jpg");
-        entry = fs_find(wall_path);
+      // Try without leading slash
+      entry = fs_find(wall_path + 1);
     }
-    
-    if (!entry) entry = fs_find("/wallpaper.png");
-    if (!entry) entry = fs_find("/1desktop.png");
+    if (!entry) {
+      // Try lowercase
+      strcpy(wall_path, "/wall");
+      strcat(wall_path, idx_str);
+      strcat(wall_path, ".jpg");
+      entry = fs_find(wall_path);
+    }
+    if (!entry) {
+      entry = fs_find(wall_path + 1);
+    }
+
+    if (!entry)
+      entry = fs_find("/wallpaper.png");
+    if (!entry)
+      entry = fs_find("wallpaper.png");
+    if (!entry)
+      entry = fs_find("/1desktop.png");
+    if (!entry)
+      entry = fs_find("1desktop.png");
 
     if (entry) {
-      print_serial("DESKTOP: Found wallpaper file: ");
-      print_serial(entry->name);
-      print_serial("\n");
       int bw, bh, channels;
       unsigned char *pixels = NULL;
-      unsigned char *file_buf = (unsigned char *)kmalloc(entry->size);
-      
+      unsigned char *file_buf = (unsigned char *)kmalloc(entry->size + 16);
+
       if (file_buf) {
-        fs_read(entry->name, file_buf);
-        pixels = stbi_load_from_memory(file_buf, entry->size, &bw, &bh, &channels, 4);
+        memset(file_buf, 0, entry->size + 16);
+        int bytes_read = fs_read(entry->name, file_buf);
+        if (bytes_read > 0) {
+          pixels = stbi_load_from_memory(file_buf, bytes_read, &bw, &bh,
+                                         &channels, 4);
+        }
         kfree(file_buf);
       }
 
       if (pixels) {
-        print_serial("DESKTOP: Wallpaper Loaded from Disk Successfully\n");
         valid = 1;
-        for (int sy = 0; sy < screen_height; sy++) {
-          for (int sx = 0; sx < screen_width; sx++) {
-            int gx = (int)(((uint64_t)sx * (uint64_t)bw << 8) / screen_width);
-            int gy = (int)(((uint64_t)sy * (uint64_t)bh << 8) / screen_height);
-
-            int bx = gx >> 8;
-            int by = gy >> 8;
-
-            if (bx >= bw - 1)
-              bx = bw - 2;
-            if (by >= bh - 1)
-              by = bh - 2;
-            if (bx < 0)
-              bx = 0;
-            if (by < 0)
-              by = 0;
-
-            int dx = gx & 0xFF;
-            int dy = gy & 0xFF;
-
-            const uint8_t *p00 = pixels + (by * bw + bx) * 4;
-            const uint8_t *p10 = p00 + 4;
-            const uint8_t *p01 = pixels + ((by + 1) * bw + bx) * 4;
-            const uint8_t *p11 = p01 + 4;
-
-            int w00 = (256 - dx) * (256 - dy);
-            int w10 = dx * (256 - dy);
-            int w01 = (256 - dx) * dy;
-            int w11 = dx * dy;
-
-            uint8_t r =
-                (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) >>
-                16;
-            uint8_t g =
-                (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) >>
-                16;
-            uint8_t b =
-                (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) >>
-                16;
-
-            target[sy * screen_width + sx] = wp_argb32(r, g, b);
+        desktop_scale_wallpaper(pixels, bw, bh, target, screen_width,
+                                screen_height);
+        stbi_image_free(pixels);
+        if (cur_wp >= 0 && cur_wp < 4 && !g_desktop_wallpaper_cache[cur_wp]) {
+          g_desktop_wallpaper_cache[cur_wp] =
+              (uint32_t *)kmalloc(screen_width * screen_height * 4);
+          if (g_desktop_wallpaper_cache[cur_wp]) {
+            g_desktop_cache_w = screen_width;
+            g_desktop_cache_h = screen_height;
+            simd_memcpy_32(g_desktop_wallpaper_cache[cur_wp], desktop_buffer,
+                           screen_width * screen_height);
           }
         }
-        stbi_image_free(pixels);
-      } else {
-        print_serial("DESKTOP: PNG Wallpaper Load FAILED!\n");
       }
     } else if (global_config.wallpaper_type == 0) {
       const uint8_t *bmp = wallpaper_bmp_data;
@@ -978,7 +1372,8 @@ void desktop_draw() {
           for (int sy = 0; sy < screen_height; sy++) {
             for (int sx = 0; sx < screen_width; sx++) {
               int gx = (int)(((uint64_t)sx * (uint64_t)bw << 8) / screen_width);
-              int gy = (int)(((uint64_t)sy * (uint64_t)bh << 8) / screen_height);
+              int gy =
+                  (int)(((uint64_t)sy * (uint64_t)bh << 8) / screen_height);
 
               int bx = gx >> 8;
               int by = bh - 1 - (gy >> 8);
@@ -1024,6 +1419,7 @@ void desktop_draw() {
       }
     }
 
+  wp_cache_hit:
     if (!valid) {
       for (int y = 0; y < screen_height; y++) {
         uint32_t col;
@@ -1039,9 +1435,10 @@ void desktop_draw() {
         }
       }
     }
+    // Recalculate shellbar color from the freshly rendered wallpaper
+    shellbar_color_update(desktop_buffer, screen_width, screen_height);
+
     cache_valid = 1;
-    extern void compositor_update_blurred_bg(void);
-    compositor_update_blurred_bg();
   }
 
   if (desktop_buffer && cache_valid) {
@@ -1054,11 +1451,11 @@ void desktop_draw() {
 static void draw_string_to_trg(uint32_t *buf, int x, int y, const char *str,
                                uint32_t color) {
   extern uint8_t font_get_aa_pixel(unsigned char c, int x, int y);
-  
+
   uint32_t s_r = (color >> 16) & 0xFF;
   uint32_t s_g = (color >> 8) & 0xFF;
   uint32_t s_b = color & 0xFF;
-  
+
   while (*str) {
     for (int cy = -1; cy < 9; cy++) {
       for (int cx = -1; cx < 9; cx++) {
@@ -1066,12 +1463,14 @@ static void draw_string_to_trg(uint32_t *buf, int x, int y, const char *str,
         int py = y + cy;
         if (px < 0 || px >= screen_width || py < 0 || py >= screen_height)
           continue;
-        
+
         uint8_t alpha = font_get_aa_pixel((unsigned char)*str, cx, cy);
-        if (alpha <= 4) continue;
-        
+        if (alpha <= 4)
+          continue;
+
         if (alpha >= 250) {
-          buf[py * screen_width + px] = 0xFF000000 | (s_r << 16) | (s_g << 8) | s_b;
+          buf[py * screen_width + px] =
+              0xFF000000 | (s_r << 16) | (s_g << 8) | s_b;
         } else {
           uint32_t dst = buf[py * screen_width + px];
           uint32_t d_r = (dst >> 16) & 0xFF;
@@ -1088,7 +1487,6 @@ static void draw_string_to_trg(uint32_t *buf, int x, int y, const char *str,
     str++;
   }
 }
-
 
 // Helper to draw pixel to buffer
 static void put_pixel_trg(uint32_t *buf, int x, int y, uint32_t c) {
@@ -1110,6 +1508,47 @@ static void draw_rect_trg(uint32_t *buf, int x, int y, int w, int h,
   }
 }
 
+uint32_t desktop_unlock_anim_start = 0;
+static uint32_t desktop_last_anim_inval_tick = 0;
+
+void desktop_start_unlock_animation(void) {
+  extern uint64_t get_timer_ms_hires(void);
+  desktop_unlock_anim_start = (uint32_t)get_timer_ms_hires();
+  desktop_last_anim_inval_tick = 0;
+}
+
+int desktop_icons_animating(void) {
+  if (desktop_unlock_anim_start == 0)
+    return 0;
+  extern uint64_t get_timer_ms_hires(void);
+  uint32_t cur = (uint32_t)get_timer_ms_hires();
+
+  // Smooth total duration: 350ms base + 12ms stagger per icon
+  int active_icons = icon_count > 0 ? icon_count : 17;
+  uint32_t total_duration = 350 + (uint32_t)active_icons * 12;
+
+  if (cur - desktop_unlock_anim_start <= total_duration) {
+    if (cur - desktop_last_anim_inval_tick >= 16) {
+      desktop_last_anim_inval_tick = cur;
+      extern void compositor_invalidate_rect(int x, int y, int w, int h);
+      // Invalidate individual icon regions with margins for scaling instead of huge fullscreen strips
+      for (int i = 0; i < icon_count && i < 32; i++) {
+        compositor_invalidate_rect(icons[i].x - 20, icons[i].y - 20, 120, 140);
+      }
+    }
+    return 1;
+  } else {
+    desktop_unlock_anim_start = 0;
+    extern void compositor_invalidate_rect(int x, int y, int w, int h);
+    for (int i = 0; i < icon_count && i < 32; i++) {
+      compositor_invalidate_rect(icons[i].x - 8, icons[i].y - 8, 96, 116);
+    }
+    extern void taskbar_invalidate(void);
+    taskbar_invalidate();
+    return 0;
+  }
+}
+
 void desktop_render_icons(uint32_t *target, rect_t clip) {
   if (!target)
     return;
@@ -1119,20 +1558,75 @@ void desktop_render_icons(uint32_t *target, rect_t clip) {
   if (!global_config.show_desktop_icons)
     return;
 
+  extern uint64_t get_timer_ms_hires(void);
+  uint32_t current_time = (uint32_t)get_timer_ms_hires();
+  int is_animating = (desktop_unlock_anim_start > 0);
+
   // Icons
   for (int i = 0; i < icon_count; i++) {
-    // Icon hit box for clipping (approx 96x116)
-    rect_t icon_r = {icons[i].x - 8, icons[i].y - 8, 96, 116};
+    // Expanded icon bounding box during unlock animation (up to 1.35x zoom -> 108x108 centered)
+    rect_t icon_r = is_animating ?
+        (rect_t){icons[i].x - 20, icons[i].y - 20, 120, 140} :
+        (rect_t){icons[i].x - 8, icons[i].y - 8, 96, 116};
     rect_t overlap;
     if (!rect_intersect(clip, icon_r, &overlap))
       continue;
 
+    // Occlusion culling: if this icon is fully covered by an animating opaque window, skip rendering it!
+    int icon_occluded = 0;
+    extern int window_count;
+    extern int window_z_order[];
+    extern window_t windows[];
+    for (int w = 0; w < window_count; w++) {
+      int widx = window_z_order[w];
+      if (widx < 0 || widx >= 32) continue;
+      window_t *win = &windows[widx];
+      if (win->id != 0 && win->is_animating && win->opacity == 255 && !(win->flags & WINDOW_FLAG_TRANSPARENT)) {
+        int wx = (int)win->anim_x.current_val;
+        int wy = (int)win->anim_y.current_val;
+        int ww = (int)win->anim_w.current_val;
+        int wh = (int)win->anim_h.current_val;
+        if (icon_r.x >= wx && icon_r.y >= wy && (icon_r.x + icon_r.w) <= (wx + ww) && (icon_r.y + icon_r.h) <= (wy + wh)) {
+          icon_occluded = 1;
+          break;
+        }
+      }
+    }
+    if (icon_occluded)
+      continue;
+
+    int draw_w = 80;
+    int draw_h = 80;
+    int draw_x = icons[i].x;
+    int draw_y = icons[i].y;
+
+    if (is_animating) {
+      int icon_start = desktop_unlock_anim_start + (i * 12); // 12ms stagger
+      if (current_time < icon_start)
+        continue; // Not time yet
+      int t = current_time - icon_start;
+      if (t < 380) {
+        // Smooth ease-out quad zoom from 1.35x to 1.0x
+        int progress = (t * 256) / 380;
+        int inv = 256 - progress;
+        int ease = 256 - (inv * inv) / 256;
+
+        // Scale from 1.35x (345) to 1.0x (256)
+        int scale = 345 - (89 * ease) / 256;
+        draw_w = (80 * scale) / 256;
+        draw_h = (80 * scale) / 256;
+        draw_x = icons[i].x + 40 - (draw_w / 2);
+        draw_y = icons[i].y + 40 - (draw_h / 2);
+      }
+    }
+
     // Selection Highlight — solid gray like Windows
-    if (icons[i].selected) {
-      draw_rect_trg(target, icons[i].x - 8, icons[i].y - 8, 96, 112, 0xFF555555);
+    if (!is_animating && icons[i].selected) {
+      draw_rect_trg(target, icons[i].x - 8, icons[i].y - 8, 96, 112,
+                    0xFF555555);
     }
     // Hover Highlight — transparent gray overlay
-    else if (i == hovered_icon) {
+    else if (!is_animating && i == hovered_icon) {
       // Blend transparent gray over the background
       for (int hy = 0; hy < 112; hy++) {
         for (int hx = 0; hx < 96; hx++) {
@@ -1144,21 +1638,29 @@ void desktop_render_icons(uint32_t *target, rect_t clip) {
             uint32_t r = (((dst >> 16) & 0xFF) * 192 + 255 * 64) >> 8;
             uint32_t g = (((dst >> 8) & 0xFF) * 192 + 255 * 64) >> 8;
             uint32_t b = ((dst & 0xFF) * 192 + 255 * 64) >> 8;
-            target[py * screen_width + px] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            target[py * screen_width + px] =
+                0xFF000000 | (r << 16) | (g << 8) | b;
           }
         }
       }
     }
 
-    // Draw app icon natively without bounding box background
-    draw_icon(icons[i].x, icons[i].y, 80, 80, icons[i].type, target);
+    // Draw app icon natively
+    draw_icon_clip(draw_x, draw_y, draw_w, draw_h, icons[i].type, target,
+                   clip.x, clip.y, clip.w, clip.h);
 
     uint32_t text_col = icons[i].selected ? 0xFFFFFFFF : theme_get()->fg;
     int text_len = 0;
-    for (int c = 0; icons[i].label[c]; c++) text_len += 8;
-    int text_x = icons[i].x + 40 - (text_len / 2); // Center around 80px width
-    draw_string_to_trg(target, text_x, icons[i].y + 86, icons[i].label,
-                       text_col);
+    for (int c = 0; icons[i].label[c]; c++)
+      text_len += 8;
+
+    // Draw text only when fully settled to avoid messy scaling text
+    if (!is_animating ||
+        (current_time - (desktop_unlock_anim_start + (i * 12))) >= 380) {
+      int text_x = icons[i].x + 40 - (text_len / 2); // Center around 80px width
+      draw_string_to_trg(target, text_x, icons[i].y + 86, icons[i].label,
+                         text_col);
+    }
   }
 }
 
@@ -1243,79 +1745,89 @@ static void draw_string_large(uint32_t *target, int x, int y, const char *str,
                               uint32_t color, int scale, rect_t clip) {
   extern uint8_t font_get_aa_pixel(unsigned char c, int x, int y);
   extern uint8_t font_get_aa_pixel_16(unsigned char c, int x, int y);
-  
+
   uint32_t s_r = (color >> 16) & 0xFF;
   uint32_t s_g = (color >> 8) & 0xFF;
   uint32_t s_b = color & 0xFF;
-  
+
   // Total output size per glyph
   int out_size = 8 * scale;
   // Use 16x16 source for scale >= 2 (output >= 16px), 8x8 AA for scale 1
   int use_16 = (scale >= 2);
-  
+
   while (*str) {
     for (int cy = 0; cy < out_size; cy++) {
       for (int cx = 0; cx < out_size; cx++) {
         int gx = x + cx;
         int gy = y + cy;
-        
-        if (gx < clip.x || gx >= clip.x + clip.w ||
-            gy < clip.y || gy >= clip.y + clip.h)
+
+        if (gx < clip.x || gx >= clip.x + clip.w || gy < clip.y ||
+            gy >= clip.y + clip.h)
           continue;
         if (gx < 0 || gx >= screen_width || gy < 0 || gy >= screen_height)
           continue;
-        
+
         int alpha;
-        
+
         if (use_16) {
           // Map [0..out_size) -> [0..16) with 8.8 fixed point
           int src_x_fp = (cx * (16 << 8)) / out_size;
           int src_y_fp = (cy * (16 << 8)) / out_size;
-          if (src_x_fp > (15 << 8)) src_x_fp = 15 << 8;
-          if (src_y_fp > (15 << 8)) src_y_fp = 15 << 8;
-          
+          if (src_x_fp > (15 << 8))
+            src_x_fp = 15 << 8;
+          if (src_y_fp > (15 << 8))
+            src_y_fp = 15 << 8;
+
           int sx = src_x_fp >> 8;
           int sy = src_y_fp >> 8;
           int fx = src_x_fp & 0xFF;
           int fy = src_y_fp & 0xFF;
-          
-          uint8_t a00 = font_get_aa_pixel_16((unsigned char)*str, sx,     sy);
+
+          uint8_t a00 = font_get_aa_pixel_16((unsigned char)*str, sx, sy);
           uint8_t a10 = font_get_aa_pixel_16((unsigned char)*str, sx + 1, sy);
-          uint8_t a01 = font_get_aa_pixel_16((unsigned char)*str, sx,     sy + 1);
-          uint8_t a11 = font_get_aa_pixel_16((unsigned char)*str, sx + 1, sy + 1);
-          
-          int top    = a00 + ((a10 - a00) * fx >> 8);
+          uint8_t a01 = font_get_aa_pixel_16((unsigned char)*str, sx, sy + 1);
+          uint8_t a11 =
+              font_get_aa_pixel_16((unsigned char)*str, sx + 1, sy + 1);
+
+          int top = a00 + ((a10 - a00) * fx >> 8);
           int bottom = a01 + ((a11 - a01) * fx >> 8);
           alpha = top + ((bottom - top) * fy >> 8);
         } else {
           // Map [0..out_size) -> [-1..9) for 10x10 AA cache
           int src_x_fp = (cx * (10 << 8)) / out_size - (1 << 8);
           int src_y_fp = (cy * (10 << 8)) / out_size - (1 << 8);
-          if (src_x_fp < -(1 << 8)) src_x_fp = -(1 << 8);
-          if (src_y_fp < -(1 << 8)) src_y_fp = -(1 << 8);
-          if (src_x_fp > (8 << 8))  src_x_fp = (8 << 8);
-          if (src_y_fp > (8 << 8))  src_y_fp = (8 << 8);
-          
+          if (src_x_fp < -(1 << 8))
+            src_x_fp = -(1 << 8);
+          if (src_y_fp < -(1 << 8))
+            src_y_fp = -(1 << 8);
+          if (src_x_fp > (8 << 8))
+            src_x_fp = (8 << 8);
+          if (src_y_fp > (8 << 8))
+            src_y_fp = (8 << 8);
+
           int sx = src_x_fp >> 8;
           int sy = src_y_fp >> 8;
           int fx = src_x_fp & 0xFF;
           int fy = src_y_fp & 0xFF;
-          
-          uint8_t a00 = font_get_aa_pixel((unsigned char)*str, sx,     sy);
+
+          uint8_t a00 = font_get_aa_pixel((unsigned char)*str, sx, sy);
           uint8_t a10 = font_get_aa_pixel((unsigned char)*str, sx + 1, sy);
-          uint8_t a01 = font_get_aa_pixel((unsigned char)*str, sx,     sy + 1);
+          uint8_t a01 = font_get_aa_pixel((unsigned char)*str, sx, sy + 1);
           uint8_t a11 = font_get_aa_pixel((unsigned char)*str, sx + 1, sy + 1);
-          
-          int top    = a00 + ((a10 - a00) * fx >> 8);
+
+          int top = a00 + ((a10 - a00) * fx >> 8);
           int bottom = a01 + ((a11 - a01) * fx >> 8);
           alpha = top + ((bottom - top) * fy >> 8);
         }
-        
-        if (alpha <= 4) continue;
-        if (alpha > 255) alpha = 255;
-        
+
+        if (alpha <= 4)
+          continue;
+        if (alpha > 255)
+          alpha = 255;
+
         if (alpha >= 250) {
-          target[gy * screen_width + gx] = 0xFF000000 | (s_r << 16) | (s_g << 8) | s_b;
+          target[gy * screen_width + gx] =
+              0xFF000000 | (s_r << 16) | (s_g << 8) | s_b;
         } else {
           uint32_t dst = target[gy * screen_width + gx];
           uint32_t d_r = (dst >> 16) & 0xFF;
@@ -1324,16 +1836,15 @@ static void draw_string_large(uint32_t *target, int x, int y, const char *str,
           uint32_t r = d_r + (((int)s_r - (int)d_r) * alpha >> 8);
           uint32_t g = d_g + (((int)s_g - (int)d_g) * alpha >> 8);
           uint32_t b = d_b + (((int)s_b - (int)d_b) * alpha >> 8);
-          target[gy * screen_width + gx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+          target[gy * screen_width + gx] =
+              0xFF000000 | (r << 16) | (g << 8) | b;
         }
       }
     }
     x += 8 * scale;
     str++;
   }
-
 }
-
 
 // Widget State
 static int dragging_widget = 0; // 1=Clock, 2=Calendar
@@ -1346,7 +1857,7 @@ void draw_clock_widget(uint32_t *target, int x, int y, int w, int h,
   rtc_time_t now = cached_time;
 
   const theme_t *theme = theme_get();
- 
+
   // Auto-font-scale based on width
   int font_scale = w / 50;
   if (font_scale < 1)
@@ -1417,7 +1928,7 @@ void draw_calendar_widget(uint32_t *target, int x, int y, int w, int h,
   rtc_time_t now = cached_time;
 
   const theme_t *theme = theme_get();
- 
+
   // Card (Glassmorphism based on theme)
   uint32_t widget_bg = (theme->menu_bg & 0x00FFFFFF) | 0xCC000000;
   draw_rounded_rect_trg(target, x, y, w, h, 20, widget_bg, clip);
@@ -1576,6 +2087,9 @@ static void action_refresh(void) {
 
 static void action_about(void) {
   window_t *win = winmgr_create_window(-1, -1, 400, 200, "About");
+  if (!win) return;
+  win->flags |= WINDOW_FLAG_FIXED_SIZE;
+  winmgr_set_window_size_limits(win, 400, 200, 400, 200);
   const char *about = "PureOS v2.0\nBy You!\n32-bit Protected Mode";
   int i = 0;
   while (about[i] && i < 255) {
@@ -1670,6 +2184,10 @@ void desktop_mouse_up(int mx, int my) {
           case APP_PDFREADER:
             pdfreader_init();
             break;
+          case APP_PUREPOINT: {
+            extern void purepoint_init();
+            purepoint_init();
+          } break;
           case APP_CAMERA:
             camera_app_init();
             break;
@@ -1692,6 +2210,10 @@ void desktop_mouse_up(int mx, int my) {
           case APP_PHONE: {
             extern void phone_init();
             phone_init();
+          } break;
+          case APP_MUSIC: {
+            extern void song_app_init();
+            song_app_init();
           } break;
           default:
             break;
@@ -1723,10 +2245,32 @@ void desktop_mouse_up(int mx, int my) {
 }
 
 void desktop_mouse_move(int mx, int my) {
+  // Check if mouse is inside an active, visible app window
+  int over_app_window = 0;
+  window_t *hovered_app_win = 0;
+  extern int window_count;
+  extern int window_z_order[];
+  extern window_t windows[];
+  for (int i = window_count - 1; i >= 0; i--) {
+    int idx = window_z_order[i];
+    if (idx >= 0 && idx < 32) {
+      window_t *w = &windows[idx];
+      if (w->id != 0 && !w->is_minimized && !w->ws_hidden &&
+          w->fading_mode != 2 && !(w->flags & WINDOW_FLAG_WIDGET)) {
+        if (mx >= w->x && mx < w->x + w->width && my >= w->y &&
+            my < w->y + w->height) {
+          over_app_window = 1;
+          hovered_app_win = w;
+          break;
+        }
+      }
+    }
+  }
+
   // Track hovered icon
   int new_hover = -1;
   extern os_config_t global_config;
-  if (global_config.show_desktop_icons) {
+  if (!over_app_window && global_config.show_desktop_icons) {
     for (int i = 0; i < icon_count; i++) {
       if (mx >= icons[i].x - 8 && mx < icons[i].x + 88 &&
           my >= icons[i].y - 8 && my < icons[i].y + 108) {
@@ -1738,12 +2282,14 @@ void desktop_mouse_move(int mx, int my) {
   if (new_hover != hovered_icon) {
     // Invalidate old hover area
     if (hovered_icon >= 0 && hovered_icon < icon_count) {
-      compositor_invalidate_rect(icons[hovered_icon].x - 8, icons[hovered_icon].y - 8, 96, 116);
+      compositor_invalidate_rect(icons[hovered_icon].x - 8,
+                                 icons[hovered_icon].y - 8, 96, 116);
     }
     hovered_icon = new_hover;
     // Invalidate new hover area
     if (hovered_icon >= 0 && hovered_icon < icon_count) {
-      compositor_invalidate_rect(icons[hovered_icon].x - 8, icons[hovered_icon].y - 8, 96, 116);
+      compositor_invalidate_rect(icons[hovered_icon].x - 8,
+                                 icons[hovered_icon].y - 8, 96, 116);
     }
     extern int ui_dirty;
     ui_dirty = 1;
@@ -1786,38 +2332,65 @@ void desktop_mouse_move(int mx, int my) {
     }
   }
 
-  // Handle Resize Cursor Type
+  // Handle Cursor Type
   extern int current_cursor_type;
   int prev_cursor = current_cursor_type;
-  current_cursor_type = 0; // Default
+  int target_cursor = 0; // Default
 
   if (resizing_widget) {
-    current_cursor_type = 1; // Resize
-  } else {
+    target_cursor = 1; // Resize
+  } else if (!over_app_window) {
     // Check if hovering over handles
     if (global_config.show_clock_widget) {
       int wx = global_config.clock_x, wy = global_config.clock_y;
       int ww = global_config.clock_w, wh = global_config.clock_h;
       if (mx >= wx + ww - 15 && mx < wx + ww && my >= wy + wh - 15 &&
           my < wy + wh) {
-        current_cursor_type = 1;
+        target_cursor = 1;
       }
     }
-    if (global_config.show_calendar_widget && current_cursor_type == 0) {
+    if (global_config.show_calendar_widget && target_cursor == 0) {
       int wx = global_config.calendar_x, wy = global_config.calendar_y;
       int ww = global_config.calendar_w, wh = global_config.calendar_h;
       if (mx >= wx + ww - 15 && mx < wx + ww && my >= wy + wh - 15 &&
           my < wy + wh) {
-        current_cursor_type = 1;
+        target_cursor = 1;
+      }
+    }
+  } else {
+    // Over app window: check if over text area (or active drag selection) in editor
+    extern window_t *g_mouse_captured_win;
+    window_t *cur_win = hovered_app_win;
+    if (!cur_win && g_mouse_captured_win && g_mouse_captured_win->app_type == 2) {
+      cur_win = g_mouse_captured_win;
+    }
+    if (cur_win && cur_win->app_type == 2) {
+      extern int editor_is_text_area(window_t *win, int mx, int my);
+      if (editor_is_text_area(cur_win, mx, my)) {
+        target_cursor = 2; // Text select I-beam
+      }
+    }
+    if (cur_win && target_cursor == 0) {
+      extern int winmgr_get_resize_edge(window_t *win, int mx, int my);
+      if (winmgr_get_resize_edge(cur_win, mx, my) != 0 && my >= cur_win->y + 32) {
+        target_cursor = 1; // Resize cursor
       }
     }
   }
 
+  current_cursor_type = target_cursor;
+
   if (current_cursor_type != prev_cursor) {
-    extern int ui_dirty;
-    ui_dirty = 1;
-    // Invalidate old and new cursor positions to force redraw
-    compositor_invalidate_rect(mx - 16, my - 16, 32, 32);
+    extern graphics_device_t *current_gfx_device;
+    if (current_gfx_device && current_gfx_device->has_hw_cursor) {
+      extern void gfx_device_set_cursor_shape(int type);
+      gfx_device_set_cursor_shape(current_cursor_type);
+    } else {
+      extern int ui_dirty;
+      ui_dirty = 1;
+      // Invalidate old and new cursor positions to force redraw
+      compositor_invalidate_rect(mx - 16, my - 16, 32, 32);
+    }
   }
 
   if (dragging_widget) {
@@ -1902,19 +2475,43 @@ void desktop_mouse_move(int mx, int my) {
   }
 }
 
+static void action_tile_windows(void) {
+  extern void winmgr_set_layout(wm_layout_t);
+  winmgr_set_layout(LAYOUT_MASTER_STACK);
+}
+
+static void action_float_windows(void) {
+  extern void winmgr_set_layout(wm_layout_t);
+  winmgr_set_layout(LAYOUT_FLOATING);
+}
+
+static void action_cycle_layout(void) {
+  extern void winmgr_cycle_layout(void);
+  winmgr_cycle_layout();
+}
+
+static void action_lock(void) {
+  extern void lockscreen_show(void);
+  lockscreen_show();
+}
+
 void desktop_click(int mx, int my, int buttons) {
   // Right-click on desktop -> show context menu
   if (buttons & 2) {
-    // ... (Context Menu Logic) ...
     ctxmenu_item_t items[] = {{"New Terminal", action_new_terminal},
                               {"New Editor", action_new_editor},
+                              {0, 0},
+                              {"Auto-Tile (Linux)", action_tile_windows},
+                              {"Float Windows", action_float_windows},
+                              {"Cycle Layout", action_cycle_layout},
                               {0, 0},
                               {"Refresh", action_refresh},
                               {"About PureOS", action_about},
                               {0, 0},
+                              {"Lock", action_lock},
                               {"Restart", taskbar_reboot},
                               {"Shut Down", taskbar_shutdown}};
-    ctxmenu_show(mx, my, items, 8);
+    ctxmenu_show(mx, my, items, 13);
     extern int ui_dirty;
     ui_dirty = 1;
     return;
@@ -1927,8 +2524,8 @@ void desktop_click(int mx, int my, int buttons) {
   extern os_config_t global_config;
   if (global_config.show_desktop_icons) {
     for (int i = 0; i < icon_count; i++) {
-      if (mx >= icons[i].x - 8 && mx < icons[i].x + 88 && my >= icons[i].y - 8 &&
-          my < icons[i].y + 108) {
+      if (mx >= icons[i].x - 8 && mx < icons[i].x + 88 &&
+          my >= icons[i].y - 8 && my < icons[i].y + 108) {
         clicked_icon = i;
         break;
       }

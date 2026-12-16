@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
 
   if (strcmp(argv[1], "list") == 0) {
     printf("Fetching repository data from /repo...\n");
-    int fd = vfs_open("/repo", 0x1);
+    int fd = vfs_open("/repo", 0);
     if (fd >= 0) {
       for (int i = 0;; i++) {
         vfs_node_t *node = vfs_readdir(fd, i);
@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     sprintf(path, "/repo/%s.pkg", argv[2]);
     printf("Installing package: %s...\n", argv[2]);
 
-    int fd = vfs_open(path, 0x1);
+    int fd = vfs_open(path, 0);
     if (fd < 0) {
       printf("Error: Package %s not found in /repo.\n", argv[2]);
       return 1;

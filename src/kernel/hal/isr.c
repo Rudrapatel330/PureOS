@@ -3,9 +3,12 @@
 #include "../../drivers/ports.h"
 #include "../../drivers/vga.h"
 #include "../string.h"
+#include "../crash.h"
 #include "idt.h"
 
 isr_t interrupt_handlers[256];
+volatile uint64_t spurious_apic_count = 0;
+volatile uint64_t spurious_pic_count = 0;
 
 extern void isr0();
 extern void isr1();
@@ -23,6 +26,22 @@ extern void isr12();
 extern void isr13();
 extern void isr14();
 extern void isr15();
+extern void isr16();
+extern void isr17();
+extern void isr18();
+extern void isr19();
+extern void isr20();
+extern void isr21();
+extern void isr22();
+extern void isr23();
+extern void isr24();
+extern void isr25();
+extern void isr26();
+extern void isr27();
+extern void isr28();
+extern void isr29();
+extern void isr30();
+extern void isr31();
 
 extern void irq0();
 extern void irq1();
@@ -46,16 +65,16 @@ void isr_install() {
     interrupt_handlers[i] = 0;
   }
 
-  // Exceptions
+  // Exceptions (IST=1 for NMI [2], Double Fault [8], Machine Check [18]; DPL=3 for #BP [3])
   idt_set_gate(0, (uint64_t)isr0, 0x08, 0x8E);
   idt_set_gate(1, (uint64_t)isr1, 0x08, 0x8E);
-  idt_set_gate(2, (uint64_t)isr2, 0x08, 0x8E);
-  idt_set_gate(3, (uint64_t)isr3, 0x08, 0x8E);
+  idt_set_gate_ist(2, (uint64_t)isr2, 0x08, 0x8E, 1);
+  idt_set_gate(3, (uint64_t)isr3, 0x08, 0xEE);
   idt_set_gate(4, (uint64_t)isr4, 0x08, 0x8E);
   idt_set_gate(5, (uint64_t)isr5, 0x08, 0x8E);
   idt_set_gate(6, (uint64_t)isr6, 0x08, 0x8E);
   idt_set_gate(7, (uint64_t)isr7, 0x08, 0x8E);
-  idt_set_gate(8, (uint64_t)isr8, 0x08, 0x8E);
+  idt_set_gate_ist(8, (uint64_t)isr8, 0x08, 0x8E, 1);
   idt_set_gate(9, (uint64_t)isr9, 0x08, 0x8E);
   idt_set_gate(10, (uint64_t)isr10, 0x08, 0x8E);
   idt_set_gate(11, (uint64_t)isr11, 0x08, 0x8E);
@@ -63,6 +82,22 @@ void isr_install() {
   idt_set_gate(13, (uint64_t)isr13, 0x08, 0x8E);
   idt_set_gate(14, (uint64_t)isr14, 0x08, 0x8E);
   idt_set_gate(15, (uint64_t)isr15, 0x08, 0x8E);
+  idt_set_gate(16, (uint64_t)isr16, 0x08, 0x8E);
+  idt_set_gate(17, (uint64_t)isr17, 0x08, 0x8E);
+  idt_set_gate_ist(18, (uint64_t)isr18, 0x08, 0x8E, 1);
+  idt_set_gate(19, (uint64_t)isr19, 0x08, 0x8E);
+  idt_set_gate(20, (uint64_t)isr20, 0x08, 0x8E);
+  idt_set_gate(21, (uint64_t)isr21, 0x08, 0x8E);
+  idt_set_gate(22, (uint64_t)isr22, 0x08, 0x8E);
+  idt_set_gate(23, (uint64_t)isr23, 0x08, 0x8E);
+  idt_set_gate(24, (uint64_t)isr24, 0x08, 0x8E);
+  idt_set_gate(25, (uint64_t)isr25, 0x08, 0x8E);
+  idt_set_gate(26, (uint64_t)isr26, 0x08, 0x8E);
+  idt_set_gate(27, (uint64_t)isr27, 0x08, 0x8E);
+  idt_set_gate(28, (uint64_t)isr28, 0x08, 0x8E);
+  idt_set_gate(29, (uint64_t)isr29, 0x08, 0x8E);
+  idt_set_gate(30, (uint64_t)isr30, 0x08, 0x8E);
+  idt_set_gate(31, (uint64_t)isr31, 0x08, 0x8E);
 
   // IRQs
   idt_set_gate(32, (uint64_t)irq0, 0x08, 0x8E);
@@ -90,6 +125,14 @@ void isr_install() {
   extern void isr49();
   idt_set_gate(49, (uint64_t)isr49, 0x08, 0x8E);
 
+  // Cross-Core TLB Shootdown IPI (Vector 0xFD = 253)
+  extern void isr253();
+  idt_set_gate(253, (uint64_t)isr253, 0x08, 0x8E);
+
+  // Spurious APIC Vector (Vector 0xFF = 255, no EOI)
+  extern void isr255();
+  idt_set_gate(255, (uint64_t)isr255, 0x08, 0x8E);
+
   // Syscall (int 0x80, DPL 3) - use SMAP-aware stub
   extern void isr128_smap();
   idt_set_gate(128, (uint64_t)isr128_smap, 0x08, 0xEE);
@@ -97,9 +140,53 @@ void isr_install() {
 
 #include "paging.h"
 
+static int isr_va_is_mapped(uint64_t va) {
+  if (va < 0x1000ULL)
+    return 0;
+  if (va >= 0x0000800000000000ULL && va < 0xFFFF800000000000ULL)
+    return 0;
+
+  uint64_t cr3 = 0;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  uint64_t *pml4 = (uint64_t *)page_table_virt(cr3 & ~0xFFFULL);
+  uint64_t pml4e = pml4[(va >> 39) & 0x1FF];
+  if (!(pml4e & 1))
+    return 0;
+
+  uint64_t *pdpt = (uint64_t *)page_table_virt(pml4e & 0x000FFFFFFFFFF000ULL);
+  uint64_t pdpte = pdpt[(va >> 30) & 0x1FF];
+  if (!(pdpte & 1))
+    return 0;
+  if (pdpte & 0x80)
+    return 1; // 1GB huge page
+
+  uint64_t *pd = (uint64_t *)page_table_virt(pdpte & 0x000FFFFFFFFFF000ULL);
+  uint64_t pde = pd[(va >> 21) & 0x1FF];
+  if (!(pde & 1))
+    return 0;
+  if (pde & 0x80)
+    return 1; // 2MB huge page
+
+  uint64_t *pt = (uint64_t *)page_table_virt(pde & 0x000FFFFFFFFFF000ULL);
+  uint64_t pte = pt[(va >> 12) & 0x1FF];
+  return (pte & 1) ? 1 : 0;
+}
+
+static void isr_print_hex_byte(uint8_t b) {
+  static const char hex[] = "0123456789abcdef";
+  char out[3];
+  out[0] = hex[(b >> 4) & 0x0F];
+  out[1] = hex[b & 0x0F];
+  out[2] = '\0';
+  print_serial(out);
+}
+
 uint64_t isr_handler(registers_t *regs) {
   if (regs->int_no < 32) {
     if (regs->int_no == 14) {
+      uint64_t r = page_fault_handler(regs);
+      if (r)
+        return r;
       print_serial("PAGE FAULT DETECTED!\n");
     }
 
@@ -115,6 +202,18 @@ uint64_t isr_handler(registers_t *regs) {
     k_itoa_hex(regs->err_code, n_str);
     print_serial(n_str);
     print_serial("\n");
+    
+    if (regs->int_no == 14) {
+      uint64_t cr2;
+      __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+      print_serial(" CR2: 0x");
+      k_itoa_hex(cr2 >> 32, n_str);
+      print_serial(n_str);
+      print_serial("_");
+      k_itoa_hex((uint32_t)cr2, n_str);
+      print_serial(n_str);
+      print_serial("\n");
+    }
 
     print_serial(" RSP: 0x");
     k_itoa_hex(regs->rsp, n_str);
@@ -127,13 +226,16 @@ uint64_t isr_handler(registers_t *regs) {
     print_serial(n_str);
     print_serial("\n");
 
-    // Hex dump of instruction at RIP
+    // Fault-safe hex dump of instruction bytes at RIP
     print_serial(" Code: ");
-    uint8_t *code = (uint8_t *)regs->rip;
-    for (int i = 0; i < 8; i++) {
-      k_itoa_hex(code[i], n_str);
-      print_serial(n_str + 14); // Just the byte
-      print_serial(" ");
+    if (isr_va_is_mapped(regs->rip) && isr_va_is_mapped(regs->rip + 7)) {
+      uint8_t *code = (uint8_t *)regs->rip;
+      for (int i = 0; i < 8; i++) {
+        isr_print_hex_byte(code[i]);
+        print_serial(" ");
+      }
+    } else {
+      print_serial("<unmapped RIP>");
     }
     print_serial("\n");
 
@@ -160,20 +262,14 @@ uint64_t isr_handler(registers_t *regs) {
     print_serial(n_str);
     print_serial("\n");
 
-    if (regs->int_no == 14) {
-      page_fault_handler(regs);
-      return (uint64_t)regs;
-    }
-
-    print_serial("Halted.\n");
-    while (1) {
-      __asm__ volatile("hlt");
-    }
+    // Try to recover (kill the offending app) or panic on a real kernel bug.
+    return crash_handle_fault(regs);
   }
 
   if (interrupt_handlers[regs->int_no] != 0) {
     isr_t handler = interrupt_handlers[regs->int_no];
-    return handler(regs);
+    uint64_t ret = handler(regs);
+    return (ret != 0) ? ret : (uint64_t)regs;
   }
 
   return (uint64_t)regs;
@@ -183,16 +279,32 @@ uint64_t irq_handler(registers_t *regs) {
   uint64_t ret_esp = (uint64_t)regs;
   if (interrupt_handlers[regs->int_no] != 0) {
     isr_t handler = interrupt_handlers[regs->int_no];
-    ret_esp = handler(regs);
+    uint64_t ret = handler(regs);
+    if (ret != 0) ret_esp = ret;
   }
 
   // Send EOI
+  extern uint32_t local_apic_phys_addr;
   extern uint32_t io_apic_phys_addr;
-  if (io_apic_phys_addr) {
+  if (local_apic_phys_addr && io_apic_phys_addr) {
     extern void lapic_eoi(void);
     lapic_eoi();
   } else {
-    // Send EOI to PICs
+    // Legacy 8259 PIC EOI with spurious IRQ7 / IRQ15 suppression (OCW3 = 0x0B reads ISR)
+    if (regs->int_no == 39) {
+      outb(0x20, 0x0B);
+      if (!(inb(0x20) & 0x80)) {
+        spurious_pic_count++;
+        return ret_esp; // Spurious IRQ7: do not send EOI
+      }
+    } else if (regs->int_no == 47) {
+      outb(0xA0, 0x0B);
+      if (!(inb(0xA0) & 0x80)) {
+        spurious_pic_count++;
+        outb(0x20, 0x20); // Spurious IRQ15: EOI Master only
+        return ret_esp;
+      }
+    }
     if (regs->int_no >= 40) {
       outb(0xA0, 0x20); // Slave
     }

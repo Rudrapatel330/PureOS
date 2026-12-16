@@ -55,5 +55,8 @@ void lapic_eoi(void);
 uint32_t lapic_read(uint32_t reg);
 void lapic_write(uint32_t reg, uint32_t data);
 void lapic_send_ipi(uint8_t target_apic_id, uint32_t flags);
+void lapic_send_ipi_mask(uint32_t cpu_mask, uint32_t flags);
+void lapic_timer_init(uint32_t freq);
+void apic_mask_all(void);
 
 #endif // APIC_H

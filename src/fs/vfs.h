@@ -1,6 +1,7 @@
 #ifndef VFS_H
 #define VFS_H
 
+#include "../kernel/spinlock.h"
 #include "../kernel/types.h"
 #include <stddef.h>
 
@@ -35,6 +36,7 @@ typedef struct {
 #define S_IFCHR  0020000  // Character device
 #define S_IFBLK  0060000  // Block device
 #define S_IFIFO  0010000  // FIFO/pipe
+#define S_IFSOCK 0140000  // Socket
 
 // Permission bits
 #define S_IRWXU  0700   // Owner: rwx
@@ -61,6 +63,7 @@ typedef struct {
 #define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
 #define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
 #define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
+#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
 
 // ======================== OPERATIONS ========================
 typedef struct {
@@ -111,13 +114,21 @@ typedef struct vfs_dentry {
   struct vfs_dentry *mount_root;
 } vfs_dentry_t;
 
-// File Handle (Stateful open file)
+#define MAX_FD 64
+
 typedef struct file_handle {
   vfs_dentry_t *dentry;
-  uint32_t offset;
+  uint64_t offset;
   uint32_t flags;
-  uint32_t f_refcount;
+  volatile uint32_t f_refcount;
 } file_handle_t;
+
+typedef struct vfs_files {
+  file_handle_t *fd[MAX_FD];
+  uint8_t fd_flags[MAX_FD];
+  volatile uint32_t refcount;
+  spinlock_irq_t lock;
+} vfs_files_t;
 
 // Global Root
 extern vfs_dentry_t *vfs_root;
@@ -138,8 +149,10 @@ vfs_inode_t *icache_lookup(void *i_ops, uint32_t inode_no);
 #define O_RDWR     0x0002
 #define O_ACCMODE  0x0003  // Mask for access mode
 #define O_CREAT    0x0040  // Create file if it doesn't exist
+#define O_EXCL     0x0080  // Fail if file already exists with O_CREAT
 #define O_TRUNC    0x0200  // Truncate to zero length
 #define O_APPEND   0x0400  // Append mode
+#define O_CLOEXEC  0x80000 // Close on exec
 
 // Seek whence
 #define SEEK_SET 0
@@ -150,12 +163,27 @@ vfs_inode_t *icache_lookup(void *i_ops, uint32_t inode_no);
 int vfs_open(const char *path, int flags);
 int vfs_open_node(vfs_dentry_t *dentry, int flags);
 int vfs_read(int fd, uint8_t *buffer, uint32_t size);
+int vfs_pread(int fd, uint8_t *buffer, uint32_t size, uint32_t offset);
 int vfs_write(int fd, const uint8_t *buffer, uint32_t size);
 void vfs_close(int fd);
-uint32_t vfs_lseek(int fd, uint32_t offset, int whence);
-void vfs_dup_fd_table(void **parent_files, void **child_files);
-void vfs_close_all_fds(void **files);
+uint64_t vfs_lseek(int fd, uint64_t offset, int whence);
+void vfs_handle_get(file_handle_t *fh);
+void vfs_handle_put(file_handle_t *fh);
+vfs_files_t *vfs_files_alloc(void);
+vfs_files_t *vfs_files_retain(vfs_files_t *files);
+vfs_files_t *vfs_files_dup(vfs_files_t *src);
+void vfs_files_put(vfs_files_t *files);
+int vfs_files_unshare(void);
+void vfs_files_close_cloexec(void);
+int vfs_close_range(uint32_t first, uint32_t last, uint32_t flags);
+void vfs_init_task_fds(vfs_files_t *files);
 int vfs_dup2(int oldfd, int newfd);
+int vfs_dup2_flags(int oldfd, int newfd, int cloexec);
+int vfs_dup_min(int oldfd, int min_fd, int cloexec);
+int vfs_get_fd_flags(int fd);
+int vfs_set_fd_flags(int fd, int flags);
+int vfs_get_file_flags(int fd);
+int vfs_set_file_flags(int fd, int flags);
 
 // ======================== PATH-BASED API ========================
 int vfs_stat(const char *path, vfs_stat_t *st);
@@ -201,10 +229,12 @@ file_operations_t *get_chrdev_fops(int major);
 #define VFS_MOUNTPOINT 0x40000
 #define VFS_SYMLINK    0x80000
 
-#define MAX_FD 64
-
 // Helper: get current time (seconds since boot)
 uint32_t vfs_get_time(void);
+
+// Helper: get current process FD table container / array
+vfs_files_t *get_current_files(void);
+file_handle_t **get_current_fd_table(void);
 
 // Helper: resolve parent directory and extract basename
 vfs_dentry_t *vfs_resolve_parent(const char *path, char *basename_out, int basename_maxlen);

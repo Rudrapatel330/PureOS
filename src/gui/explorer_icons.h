@@ -6,6 +6,7 @@
 
 // Drawn with winmgr_put_pixel alpha blending
 void draw_bitmap_argb(window_t *win, int x, int y, int w, int h, const uint32_t *data);
+void draw_bitmap_argb_scaled(window_t *win, int x, int y, int dst_w, int dst_h, int src_w, int src_h, const uint32_t *data);
 
 extern const uint32_t icon_folder_48[2304];
 void draw_icon_folder_48(window_t *win, int x, int y);

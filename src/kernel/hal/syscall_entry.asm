@@ -13,66 +13,69 @@ syscall_entry_asm:
     ; Swap to kernel GS base (for per-CPU data)
     swapgs
     
-    ; Save user RSP to r8 (temp), then load per-CPU kernel stack
-    mov r8, rsp
+    ; Save user RSP to gs:24 temporarily
+    mov [gs:24], rsp
     mov rsp, [gs:8]
-    sub rsp, 512  ; Make room
     
-    ; Save user registers (syscall clobbers RCX and R11)
-    push r15
-    push r14
-    push r13
-    push r12
-    push r11      ; r11 = saved RFLAGS
-    push r10
-    push r9
-    push r8       ; r8 = user RSP
-    push rdi
-    push rsi
-    push rbp
-    push rbx
-    push rdx
-    push rcx      ; rcx = user RIP
+    ; Construct registers_t on kernel stack
+    push 0x23          ; ss
+    push qword [gs:24] ; rsp (user)
+    push r11           ; rflags (syscall saves RFLAGS in r11)
+    push 0x1B          ; cs (user code segment)
+    push rcx           ; rip (syscall saves RIP in rcx)
+    push 0             ; err_code
+    push 0x88          ; int_no (CPU syscall instruction, distinct from int 0x80)
+    
+    ; Save general purpose registers
+    ; Save general purpose registers
     push rax
+    push rcx           ; rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8            ; original r8 (5th syscall argument)
+    push r9
+    push r10
+    push r11           ; r11
+    push r12
+    push r13
+    push r14
+    push r15
     
-    ; Enable SMAP access to user pages (stac = Set AC Flag)
-    stac
-    
-    ; Set up arguments for C handler
+    ; Set up arguments for C handler (SysV ABI requires DF=0)
+    cld
     mov rdi, rsp
     
     ; Call the C syscall handler
     call syscall_handler
     
-    ; Disable SMAP access to user pages (clac = Clear AC Flag)
-    clac
-    
     ; Restore regs from returned regs_t pointer (rax)
     mov rsp, rax
     
-    ; Pop registers in reverse order
-    pop rax
-    pop rcx       ; rcx = user RIP (for sysret)
-    pop rdx
-    pop rbx
-    pop rbp
-    pop rsi
-    pop rdi
-    pop r8        ; r8 = user RSP (for sysret)
-    pop r9
-    pop r10
-    pop r11       ; r11 = saved RFLAGS (for sysret)
-    pop r12
-    pop r13
-    pop r14
+    ; Pop general purpose registers
     pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
     
-    ; Restore user RSP
-    mov rsp, r8
-    
-    ; Swap GS back
+    ; Skip int_no, err_code
+    add rsp, 16
+
+    ; Stack now holds exactly the iretq frame: [rip][cs][rflags][rsp][ss]
+    ; Swap GS back and return to user mode via iretq (uses frame CS/SS directly)
     swapgs
-    
-    ; Return to user mode via sysret
-    ; RCX = RIP, R11 = RFLAGS
-    sysretq
+    iretq
+

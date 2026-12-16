@@ -114,12 +114,55 @@ void paging_init() {
   pdpt0->directories_physical[0] = phys_pd_id | 0x7;
   print_serial("PAGING: pdpt0 set, about to enter loop...\n");
 
-  for (int i = 0; i < 512; i++) {
+  // Use 4KB page table for first 2MB so Page 0 (0x0 - 0xFFF) can be unmapped to protect IVT/BDA
+  uint32_t phys_pt0;
+  page_table_t *pt0 = (page_table_t *)kmalloc_ap(sizeof(page_table_t), &phys_pt0);
+  memset(pt0, 0, sizeof(page_table_t));
+  pd_id->tables[0] = pt0;
+  pd_id->tables_physical[0] = phys_pt0 | 0x7;
+
+  // Page 0 (0x0 - 0xFFF) is UNMAPPED (present = 0) to protect location 0
+  pt0->pages[0].present = 0;
+  pt0->pages[0].rw = 0;
+  pt0->pages[0].user = 0;
+  pt0->pages[0].frame = 0;
+
+  for (int j = 1; j < 512; j++) {
+    pt0->pages[j].present = 1;
+    pt0->pages[j].rw = 1;
+    pt0->pages[j].user = 0;
+    pt0->pages[j].frame = j;
+  }
+
+  for (int i = 1; i < 512; i++) {
     // Present(0) | RW(1) | User(2) | PS(7) = 0x87
     pd_id->tables_physical[i] = ((uint64_t)i * 0x200000) | 0x87;
     pd_id->tables[i] = 0; // No page table - 2MB large page
   }
-  print_serial("PAGING: 1GB identity map done.\n");
+
+  // Identity map 2nd GB (1GB-2GB)
+  uint32_t phys_pd_id1;
+  page_directory_t *pd_id1 = (page_directory_t *)kmalloc_ap(sizeof(page_directory_t), &phys_pd_id1);
+  memset(pd_id1, 0, sizeof(page_directory_t));
+  pdpt0->directories[1] = pd_id1;
+  pdpt0->directories_physical[1] = phys_pd_id1 | 0x7;
+  for (int i = 0; i < 512; i++) {
+    pd_id1->tables_physical[i] = (0x40000000ULL + (uint64_t)i * 0x200000) | 0x87;
+    pd_id1->tables[i] = 0;
+  }
+
+  // Identity map 3rd GB (2GB-3GB)
+  uint32_t phys_pd_id2;
+  page_directory_t *pd_id2 = (page_directory_t *)kmalloc_ap(sizeof(page_directory_t), &phys_pd_id2);
+  memset(pd_id2, 0, sizeof(page_directory_t));
+  pdpt0->directories[2] = pd_id2;
+  pdpt0->directories_physical[2] = phys_pd_id2 | 0x7;
+  for (int i = 0; i < 512; i++) {
+    pd_id2->tables_physical[i] = (0x80000000ULL + (uint64_t)i * 0x200000) | 0x87;
+    pd_id2->tables[i] = 0;
+  }
+
+  print_serial("PAGING: 3GB identity map done.\n");
 
   // ==== Higher-half mappings (all in PDPT[3], covers 0xC0000000-0xFFFFFFFF)
   // ====
@@ -140,9 +183,11 @@ void paging_init() {
   }
 
   // 0xF0000000-0xFFFFFFFF: APIC/MMIO (256MB = 128 x 2MB, PD[384..511])
+  // Mapped uncached (PCD=1) so writes to MMIO registers like NVMe doorbells
+  // reach the device directly instead of being coalesced in write-back cache.
   for (int i = 384; i < 512; i++) {
     // Virtual 0xC0000000 + i*2MB = physical address (identity-mapped MMIO)
-    pd_hi->tables_physical[i] = (0xC0000000ULL + (uint64_t)i * 0x200000) | 0x83;
+    pd_hi->tables_physical[i] = (0xC0000000ULL + (uint64_t)i * 0x200000) | 0x93;
     pd_hi->tables[i] = 0;
   }
 
@@ -203,9 +248,29 @@ pml4_table_t *paging_create_user_address_space() {
   memset(pml4, 0, sizeof(pml4_table_t));
   pml4->phys_addr = phys;
 
-  // Copy kernel mappings (PDPT[0] contains identity and higher-half)
-  pml4->pdpts[0] = kernel_pml4->pdpts[0];
-  pml4->pdpt_physical[0] = kernel_pml4->pdpt_physical[0];
+  // Create a new PDPT0 for the user process
+  uint32_t phys_pdpt0;
+  page_directory_pointer_t *pdpt0 = (page_directory_pointer_t *)kmalloc_ap(
+      sizeof(page_directory_pointer_t), &phys_pdpt0);
+  memset(pdpt0, 0, sizeof(page_directory_pointer_t));
+  
+  pml4->pdpts[0] = pdpt0;
+  pml4->pdpt_physical[0] = phys_pdpt0 | 0x7;
+
+  // Copy kernel mappings by duplicating the page directories
+  // This ensures identity maps (PDPT[0]->directories[0]) and 
+  // higher-half maps (PDPT[0]->directories[3]) are copied by value,
+  // preventing user processes from corrupting the kernel's shared PDEs.
+  for (int i = 0; i < 512; i++) {
+    if (kernel_pml4->pdpts[0]->directories[i]) {
+      uint32_t phys_pd;
+      page_directory_t *pd = (page_directory_t *)kmalloc_ap(sizeof(page_directory_t), &phys_pd);
+      memcpy(pd, kernel_pml4->pdpts[0]->directories[i], sizeof(page_directory_t));
+      
+      pdpt0->directories[i] = pd;
+      pdpt0->directories_physical[i] = phys_pd | 0x7;
+    }
+  }
 
   return pml4;
 }

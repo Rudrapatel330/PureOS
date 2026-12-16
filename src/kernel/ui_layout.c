@@ -7,14 +7,31 @@ int ui_get_font_scale(void) {
     return FONT_SCALE_NORMAL;
 }
 
+extern int ttf_get_default_font(void);
+extern int ttf_measure_text(const char *text, int font_size);
+extern int ttf_text_width_size(int font_slot, float font_size, const char *text);
+extern void ttf_draw_text_size(void *win_ptr, int font_slot, float font_size, int x, int y, const char *text, uint32_t color);
+
 extern int font_get_width_16(unsigned char c);
+
 int ui_measure_text_width(const char *text, int font_scale) {
     if (!text) return 0;
+    int df = ttf_get_default_font();
+    if (df >= 0) {
+        return ttf_measure_text(text, font_scale);
+    }
     int w = 0;
     while (*text) {
-        if (font_scale >= 10) w += (font_get_width_16((unsigned char)*text) * font_scale) / 16;
-        else w += font_scale;
-        text++;
+        unsigned char c = (unsigned char)*text++;
+        if (c == ' ') {
+            int space_w = (font_scale >= 10) ? ((7 * font_scale + 8) / 16) : ((font_scale * 3) / 4);
+            if (space_w < 4) space_w = 4;
+            w += space_w;
+        } else {
+            int cw = (font_scale >= 10) ? ((font_get_width_16(c) * font_scale + 8) / 16) : font_scale;
+            if (cw < 1) cw = 1;
+            w += cw + 1;
+        }
     }
     return w;
 }
@@ -25,6 +42,7 @@ int ui_measure_text_height(const char *text, int max_width, int font_scale) {
     int line_height = font_scale + 4;
     int lines = 1;
     int current_w = 0;
+    int df = ttf_get_default_font();
     
     const char *p = text;
     const char *last_space = 0;
@@ -37,7 +55,16 @@ int ui_measure_text_height(const char *text, int max_width, int font_scale) {
         } else {
             if (*p == ' ') last_space = p;
             
-            if (font_scale >= 10) current_w += (font_get_width_16((unsigned char)*p) * font_scale) / 16; else current_w += font_scale;
+            int cw = 0;
+            if (df >= 0) {
+                char temp[2] = {*p, 0};
+                cw = ttf_text_width_size(df, (float)font_scale, temp);
+            } else {
+                if (font_scale >= 10) cw = (font_get_width_16((unsigned char)*p) * font_scale) / 16; 
+                else cw = font_scale;
+            }
+            
+            current_w += cw;
             if (current_w > max_width) {
                 lines++;
                 if (last_space) {
@@ -58,14 +85,25 @@ extern void winmgr_draw_char_scaled(window_t *win, int x, int y, char c, uint32_
 
 void ui_draw_text_scaled(window_t *win, int x, int y, const char *text, uint32_t color, int font_scale) {
     if (!win || !text) return;
+    int df = ttf_get_default_font();
+    if (df >= 0) {
+        ttf_draw_text_size((void*)win, df, (float)font_scale, x, y, text, color);
+        return;
+    }
     int cur_x = x;
-    extern int font_get_width_16(unsigned char c);
     while (*text) {
         if (*text == '\n') break;
-        unsigned char c = *text++;
-        winmgr_draw_char_scaled(win, cur_x, y, c, color, font_scale);
-        if (font_scale >= 10) cur_x += (font_get_width_16(c) * font_scale) / 16;
-        else cur_x += font_scale;
+        unsigned char c = (unsigned char)*text++;
+        if (c == ' ') {
+            int space_w = (font_scale >= 10) ? ((7 * font_scale + 8) / 16) : ((font_scale * 3) / 4);
+            if (space_w < 4) space_w = 4;
+            cur_x += space_w;
+        } else {
+            winmgr_draw_char_scaled(win, cur_x, y, c, color, font_scale);
+            int cw = (font_scale >= 10) ? ((font_get_width_16(c) * font_scale + 8) / 16) : font_scale;
+            if (cw < 1) cw = 1;
+            cur_x += cw + 1;
+        }
     }
 }
 
@@ -73,8 +111,8 @@ void ui_draw_text_wrapped(window_t *win, int x, int y, int max_width, const char
     if (!win || !text || max_width <= 0) return;
     
     int line_height = font_scale + 4;
-    int cur_x = x;
     int cur_y = y;
+    int df = ttf_get_default_font();
     
     const char *p = text;
     const char *last_space = 0;
@@ -99,7 +137,15 @@ void ui_draw_text_wrapped(window_t *win, int x, int y, int max_width, const char
         } else {
             if (*p == ' ') last_space = p;
             
-            if (font_scale >= 10) current_w += (font_get_width_16((unsigned char)*p) * font_scale) / 16; else current_w += font_scale;
+            int cw = 0;
+            if (df >= 0) {
+                char temp[2] = {*p, 0};
+                cw = ttf_text_width_size(df, (float)font_scale, temp);
+            } else {
+                if (font_scale >= 10) cw = (font_get_width_16((unsigned char)*p) * font_scale) / 16;
+                else cw = font_scale;
+            }
+            current_w += cw;
             if (current_w > max_width) {
                 // Wrap
                 const char *wrap_point = last_space ? last_space : p;

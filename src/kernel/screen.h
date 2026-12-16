@@ -11,7 +11,8 @@
 // External variables
 extern int screen_width;
 extern int screen_height;
-extern int current_cursor_type; // 0 = default, 1 = resize
+extern int screen_pitch;
+extern int current_cursor_type; // 0 = default, 1 = resize, 2 = text select
 
 // Function prototypes for screen operations
 void vga_flip(void);

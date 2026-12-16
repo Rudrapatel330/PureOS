@@ -51,11 +51,10 @@ static char input_buffer[64];
 static int input_pos = 0;
 static char popup_msg[64] = {0};
 
-static void fm_show_popup(const char *msg) {
+static void fm_show_popup(window_t *win, const char *msg) {
   strcpy(popup_msg, msg);
   ui_mode = FM_MODE_MSG;
-  extern int ui_dirty;
-  ui_dirty = 1;
+  WIN_DIRTY(win);
 }
 
 // Context Menu
@@ -181,6 +180,8 @@ static void fm_refresh() {
         file_list[idx].mode = 0;
       }
       idx++;
+      if (node->inode && node->inode->refcount > 0) node->inode->refcount--;
+      kfree(node);
     }
     file_count = idx;
     vfs_close(fd);
@@ -504,10 +505,15 @@ static void fm_draw_input_dialog(window_t *win) {
   // Input field
   winmgr_fill_rect(win, dx + 10, dy + 38, 180, 16, 0xFFFF);
   winmgr_draw_rect(win, dx + 10, dy + 38, 180, 16, 0x8410);
-  winmgr_draw_text(win, dx + 14, dy + 42, input_buffer, 0x0000);
+  winmgr_draw_text_mono(win, dx + 14, dy + 42, input_buffer, 0x0000);
 
   // Cursor blink
-  int cx = dx + 14 + input_pos * 8;
+  char tmp_in[64];
+  int ip = input_pos;
+  if (ip > (int)strlen(input_buffer)) ip = strlen(input_buffer);
+  memcpy(tmp_in, input_buffer, ip);
+  tmp_in[ip] = 0;
+  int cx = dx + 14 + winmgr_measure_text_mono(tmp_in);
   winmgr_fill_rect(win, cx, dy + 39, 1, 14, 0x0000);
 
   // OK/Cancel buttons
@@ -665,7 +671,7 @@ static void fm_on_copy(void *w) {
   }
 
   if (file_list[selected_index].is_dir) {
-    fm_show_popup("Folders not supported");
+    fm_show_popup((window_t *)w, "Folders not supported");
     ((window_t *)w)->needs_redraw = 1;
     return;
   }
@@ -676,7 +682,7 @@ static void fm_on_copy(void *w) {
   char msg[64];
   strcpy(msg, "Copied ");
   strcat(msg, file_list[selected_index].name);
-  fm_show_popup(msg);
+  fm_show_popup((window_t *)w, msg);
   ((window_t *)w)->needs_redraw = 1;
 }
 
@@ -699,7 +705,7 @@ static void fm_on_cut(void *w) {
   }
 
   if (file_list[selected_index].is_dir) {
-    fm_show_popup("Folders not supported");
+    fm_show_popup((window_t *)w, "Folders not supported");
     ((window_t *)w)->needs_redraw = 1;
     return;
   }
@@ -710,7 +716,7 @@ static void fm_on_cut(void *w) {
   char msg[64];
   strcpy(msg, "Cut ");
   strcat(msg, file_list[selected_index].name);
-  fm_show_popup(msg);
+  fm_show_popup((window_t *)w, msg);
   ((window_t *)w)->needs_redraw = 1;
 }
 
@@ -739,7 +745,7 @@ static void fm_on_paste(void *w, const char *path) {
 
   // Check if source and destination are the same
   if (strcmp(path, dest_path) == 0) {
-    fm_show_popup("Error: Same location!");
+    fm_show_popup((window_t *)w, "Error: Same location!");
     ((window_t *)w)->needs_redraw = 1;
     return;
   }
@@ -759,7 +765,7 @@ static void fm_on_paste(void *w, const char *path) {
     strcpy(msg, "Nothing to paste.");
   }
 
-  fm_show_popup(msg);
+  fm_show_popup((window_t *)w, msg);
   fm_refresh();
   ((window_t *)w)->needs_redraw = 1;
 }
@@ -771,8 +777,7 @@ void filemgr_on_key(window_t *win, int key, char c) {
     if (c == '\n' || key == 0x1C || key == 0x01) {
       ui_mode = FM_MODE_BROWSE;
       win->needs_redraw = 1;
-      extern int ui_dirty;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
     }
     return;
   }
@@ -786,24 +791,24 @@ void filemgr_on_key(window_t *win, int key, char c) {
         fm_action_new_file();
       ui_mode = FM_MODE_BROWSE;
       win->needs_redraw = 1;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
     } else if (key == 0x01) { // Escape
       ui_mode = FM_MODE_BROWSE;
       win->needs_redraw = 1;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
     } else if (c == '\b') {
       if (input_pos > 0) {
         input_pos--;
         input_buffer[input_pos] = 0;
         win->needs_redraw = 1;
-        ui_dirty = 1;
+        WIN_DIRTY(win);
       }
     } else if (c >= 32 && c < 127 && input_pos < 11) {
       // FAT 8.3 limit: max 12 chars including dot
       input_buffer[input_pos++] = c;
       input_buffer[input_pos] = 0;
       win->needs_redraw = 1;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
     }
     return;
   }
@@ -813,12 +818,12 @@ void filemgr_on_key(window_t *win, int key, char c) {
     if (selected_index > 0)
       selected_index--;
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
   } else if (key == 0x50) { // Down arrow
     if (selected_index < file_count - 1)
       selected_index++;
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
   } else if (c == '\n' || key == 0x1C) { // Enter
     if (at_root) {
       if (selected_index >= 0 && selected_index < file_count) {
@@ -836,14 +841,14 @@ void filemgr_on_key(window_t *win, int key, char c) {
       }
     }
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
   } else if (c == '\b') { // Backspace = go up
     if (at_root)
       return;
     fm_path_up();
     fm_refresh();
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
   }
 }
 
@@ -870,11 +875,15 @@ void filemgr_on_mouse(window_t *win, int mx, int my, int buttons) {
   }
   if (hover_btn_id != old_hover) {
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
   }
 
-  if (!(buttons & 1))
-    return; // Only handle left click
+  static int prev_fm_btn = 0;
+  int is_click = (buttons & 1) && !(prev_fm_btn & 1);
+  prev_fm_btn = buttons;
+
+  if (!is_click)
+    return; // Only handle left click down edge
 
   if (ui_mode == FM_MODE_MSG) {
     int bw = win->width;
@@ -883,8 +892,7 @@ void filemgr_on_mouse(window_t *win, int mx, int my, int buttons) {
     if (rx >= dx + 60 && rx < dx + 140 && ry >= dy + 58 && ry < dy + 74) {
       ui_mode = FM_MODE_BROWSE;
       win->needs_redraw = 1;
-      extern int ui_dirty;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
     }
     return;
   }
@@ -903,14 +911,14 @@ void filemgr_on_mouse(window_t *win, int mx, int my, int buttons) {
         fm_action_new_file();
       ui_mode = FM_MODE_BROWSE;
       win->needs_redraw = 1;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
       return;
     }
     // Cancel button
     if (rx >= dx + 105 && rx < dx + 160 && ry >= dy + 58 && ry < dy + 74) {
       ui_mode = FM_MODE_BROWSE;
       win->needs_redraw = 1;
-      ui_dirty = 1;
+      WIN_DIRTY(win);
       return;
     }
     return; // Dialog eats all clicks
@@ -946,7 +954,7 @@ void filemgr_on_mouse(window_t *win, int mx, int my, int buttons) {
       fm_action_delete();
     }
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
     return;
   }
 
@@ -979,6 +987,31 @@ void filemgr_on_mouse(window_t *win, int mx, int my, int buttons) {
               fm_navigate_to(file_list[clicked_index].name);
             }
             fm_refresh();
+          } else {
+            char full_path[FM_MAX_PATH];
+            if (strcmp(current_path, "/") == 0) {
+              full_path[0] = '/';
+              strcpy(full_path + 1, file_list[clicked_index].name);
+            } else {
+              strcpy(full_path, current_path);
+              int len = fm_str_len(full_path);
+              full_path[len] = '/';
+              strcpy(full_path + len + 1, file_list[clicked_index].name);
+            }
+            int len = fm_str_len(full_path);
+            if (len >= 4) {
+              char ext_up[5];
+              int k = 0;
+              for (int i = len - 4; i < len; i++) {
+                char c = full_path[i];
+                ext_up[k++] = (c >= 'a' && c <= 'z') ? c - 32 : c;
+              }
+              ext_up[4] = 0;
+              if (strcmp(ext_up, ".MP4") == 0 || strcmp(ext_up, ".MPG") == 0) {
+                extern void videoplayer_init(const char *);
+                videoplayer_init(full_path);
+              }
+            }
           }
         } else {
           selected_index = clicked_index;
@@ -986,7 +1019,7 @@ void filemgr_on_mouse(window_t *win, int mx, int my, int buttons) {
       }
     }
     win->needs_redraw = 1;
-    ui_dirty = 1;
+    WIN_DIRTY(win);
   }
 }
 
@@ -1006,7 +1039,7 @@ static void filemgr_on_scroll(void *w, int direction) {
   if (scroll_offset > max_scroll)
     scroll_offset = max_scroll;
   win->needs_redraw = 1;
-  ui_dirty = 1;
+  WIN_DIRTY(win);
 }
 
 // ======================== INIT ========================
@@ -1029,8 +1062,7 @@ void filemgr_init() {
     winmgr_bring_to_front(existing_win);
     fm_refresh();
     existing_win->needs_redraw = 1;
-    extern int ui_dirty;
-    ui_dirty = 1;
+    WIN_DIRTY(existing_win);
     return;
   }
 
@@ -1050,6 +1082,7 @@ void filemgr_init() {
   filemgr_win->bg_color = 0xFFFFFF; // White (32-bit)
   filemgr_win->app_type = 5;        // Files
   filemgr_win->blur_enabled = 0;
+  winmgr_set_window_size_limits(filemgr_win, 480, 340, 0, 0);
 
   // Start at "My Computer"
   at_root = 1;

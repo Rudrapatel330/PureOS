@@ -16,6 +16,8 @@ void vga_flip(); // Double Buffering
 void vga_put_pixel_lfb(int x, int y, uint32_t color, uint32_t *buffer);
 void vga_draw_rect_lfb(int x, int y, int w, int h, uint32_t color,
                        uint32_t *buffer);
+void vga_draw_rect_lfb_clip(int x, int y, int w, int h, uint32_t color,
+                            uint32_t *buffer, int clip_x, int clip_y, int clip_w, int clip_h);
 void vga_draw_char_lfb(int x, int y, char c, uint32_t color, uint32_t *buffer);
 void vga_draw_string_lfb(int x, int y, const char *str, uint32_t color,
                          uint32_t *buffer);
@@ -34,6 +36,10 @@ void vga_draw_scaled_bitmap(int dx, int dy, int dw, int dh, uint32_t *src_buf,
                             int dest_h);
 
 // Alpha blend / Rounded rects
+void vga_draw_rect_blend_lfb_clip(int x, int y, int w, int h, uint32_t bg_color,
+                                  int border_thickness, uint32_t border_color,
+                                  uint32_t *buffer, int radius,
+                                  int clip_x, int clip_y, int clip_w, int clip_h);
 void vga_draw_rect_blend_lfb_ex(int x, int y, int w, int h, uint32_t bg_color,
                                 int border_thickness, uint32_t border_color,
                                 uint32_t *buffer, int radius);

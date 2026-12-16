@@ -5,6 +5,22 @@
 
 #define ELF_MAGIC 0x464C457F // "\x7FELF"
 
+// ELF Object File Types (e_type)
+#define ET_NONE 0
+#define ET_REL  1
+#define ET_EXEC 2
+#define ET_DYN  3
+#define ET_CORE 4
+
+// ELF Segment Permission Flags (p_flags)
+#define PF_X 1
+#define PF_W 2
+#define PF_R 4
+
+// Dedicated virtual address load bases for relocatable (ET_DYN) objects
+#define ELF_ET_DYN_EXEC_BASE 0x00400000ULL
+#define ELF_INTERP_BASE      0x80000000ULL
+
 typedef struct {
   uint8_t e_ident[16];
   uint16_t e_type;
@@ -101,9 +117,44 @@ typedef struct {
 #define R_X86_64_8 14
 #define R_X86_64_PC8 15
 
+// Auxiliary Vector types for System V AMD64 ABI
+#define AT_NULL     0
+#define AT_IGNORE   1
+#define AT_EXECFD   2
+#define AT_PHDR     3
+#define AT_PHENT    4
+#define AT_PHNUM    5
+#define AT_PAGESZ   6
+#define AT_BASE     7
+#define AT_FLAGS    8
+#define AT_ENTRY    9
+#define AT_NOTELF   10
+#define AT_UID      11
+#define AT_EUID     12
+#define AT_GID      13
+#define AT_EGID     14
+#define AT_PLATFORM 15
+#define AT_HWCAP    16
+#define AT_CLKTCK   17
+#define AT_SECURE   23
+#define AT_BASE_PLATFORM 24
+#define AT_RANDOM   25
+#define AT_HWCAP2   26
+#define AT_EXECFN   31
+#define AT_SYSINFO_EHDR 33
+
+typedef struct {
+    uint64_t a_type;
+    uint64_t a_val;
+} Elf64_auxv_t;
+
 #include "task.h"
 
 int elf_load_file(const char *path);
-int elf_load_into_process(task_t *t, const char *path);
+int elf_load_into_process(task_t *t, const char *path, char *const argv[], char *const envp[]);
+int elf_map_segments(task_t *t, int fd, elf64_header_t *hdr,
+                     uint64_t base_offset,
+                     uint64_t *entry_out, uint64_t *base_out,
+                     uint64_t *end_out);
 
 #endif

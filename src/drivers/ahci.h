@@ -137,6 +137,7 @@ typedef struct {
 // ATA Commands
 #define ATA_CMD_READ_DMA_EX 0x25
 #define ATA_CMD_WRITE_DMA_EX 0x35
+#define ATA_CMD_FLUSH_CACHE_EXT 0xEA
 #define ATA_CMD_IDENTIFY 0xEC
 
 // ATA Status bits
@@ -152,10 +153,13 @@ typedef struct {
 // HBA PxIS bits
 #define HBA_PxIS_TFES (1 << 30)
 
+#define AHCI_BOUNCE_SECTORS 8 // 4KB DMA chunk (single PRDT entry <= 8 slots)
+
 void ahci_init(uint32_t bar5);
 int ahci_read_sectors(int portno, uint64_t lba, uint32_t count, void *buffer);
 int ahci_write_sectors(int portno, uint64_t lba, uint32_t count,
                        const void *buffer);
 int ahci_get_sata_port(void);
+void ahci_shutdown(void);
 
 #endif

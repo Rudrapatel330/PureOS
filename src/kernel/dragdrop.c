@@ -7,8 +7,11 @@ file_drag_state_t g_file_drag;
 
 void file_drag_start(window_t *win, const char *path, const char *filename, int is_dir, int is_cut, int mx, int my) {
     g_file_drag.active = 1;
-    strcpy(g_file_drag.source_path, path);
-    strcpy(g_file_drag.filename, filename);
+    strncpy(g_file_drag.source_path, path, sizeof(g_file_drag.source_path) - 1);
+    g_file_drag.source_path[sizeof(g_file_drag.source_path) - 1] = 0;
+    strncpy(g_file_drag.filename, filename, sizeof(g_file_drag.filename) - 1);
+    g_file_drag.filename[sizeof(g_file_drag.filename) - 1] = 0;
+    g_file_drag.phone_handle = 0;
     g_file_drag.is_dir = is_dir;
     g_file_drag.is_cut = is_cut;
     g_file_drag.source_win = win;
@@ -16,6 +19,14 @@ void file_drag_start(window_t *win, const char *path, const char *filename, int 
     g_file_drag.last_my = my;
     extern void compositor_invalidate_rect(int x, int y, int w, int h);
     compositor_invalidate_rect(mx - 20, my - 20, 64, 64);
+}
+
+void file_drag_set_phone_handle(uint32_t handle) {
+    g_file_drag.phone_handle = handle;
+}
+
+uint32_t file_drag_get_phone_handle(void) {
+    return g_file_drag.phone_handle;
 }
 
 void file_drag_end(void) {
@@ -27,6 +38,7 @@ void file_drag_end(void) {
     g_file_drag.active = 0;
     g_file_drag.source_path[0] = 0;
     g_file_drag.filename[0] = 0;
+    g_file_drag.phone_handle = 0;
     g_file_drag.source_win = 0;
 }
 

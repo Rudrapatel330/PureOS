@@ -90,21 +90,39 @@ int tcp_check_connect(tcp_conn_t *conn) {
 }
 
 int tcp_send(tcp_conn_t *conn, const void *data, int len) {
-  if (conn->lwip_fd < 0) return -1;
-  
-  if (conn->tx_len + len > (int)sizeof(conn->tx_buf)) {
-      // Buffer full. We must drop the ENTIRE packet to avoid corrupting the stream
-      print_serial("LWIP: tx buffer full, dropping packet\n");
-      return -1;
-  }
-  
-  memcpy(conn->tx_buf + conn->tx_len, data, len);
-  conn->tx_len += len;
-  
-  // Try to flush immediately
-  tcp_flush(conn);
-  
-  return len;
+    if (conn->lwip_fd < 0) return -1;
+    
+    int sent = 0;
+    const uint8_t *p = (const uint8_t *)data;
+    extern uint64_t get_timer_ms_hires();
+    
+    while (sent < len && conn->lwip_fd >= 0) {
+        int space = sizeof(conn->tx_buf) - conn->tx_len;
+        if (space > 0) {
+            int chunk = len - sent;
+            if (chunk > space) chunk = space;
+            memcpy(conn->tx_buf + conn->tx_len, p + sent, chunk);
+            conn->tx_len += chunk;
+            sent += chunk;
+        }
+        
+        // Flush buffer, but never wait forever: if the peer/relay stops
+        // reading, give up after 500ms and fail the send so the caller can
+        // abort the operation instead of hanging the whole system.
+        uint64_t flush_deadline = get_timer_ms_hires() + 500;
+        while (conn->tx_len > 0 && conn->lwip_fd >= 0) {
+            tcp_flush(conn);
+            if (conn->tx_len > 0) {
+                if (get_timer_ms_hires() >= flush_deadline) {
+                    return -1; // could not flush in time - caller should tcp_close()
+                }
+                __asm__ volatile("int $49");
+            }
+        }
+    }
+    
+    if (conn->lwip_fd < 0) return -1;
+    return len;
 }
 
 void tcp_flush(tcp_conn_t *conn) {
@@ -119,8 +137,7 @@ void tcp_flush(tcp_conn_t *conn) {
     } else if (n < 0) {
         if (errno != EWOULDBLOCK && errno != EAGAIN) {
             print_serial("LWIP: write failed in flush\n");
-            // If it's a fatal error, we could close, but for now just clear buffer to avoid infinite loop
-            // Actually, keep it. The connection will be closed eventually.
+            conn->lwip_fd = -1; // Fatal error, mark as closed
         }
     }
 }
@@ -146,8 +163,9 @@ int tcp_recv(tcp_conn_t *conn, void *buf, int max_len) {
   if (n < 0) {
     if (errno == EWOULDBLOCK || errno == EAGAIN) return 0;
     // Timeout or error
-    return 0; 
+    return -1; 
   }
+  if (n == 0) return -2; // EOF
   return n;
 }
 

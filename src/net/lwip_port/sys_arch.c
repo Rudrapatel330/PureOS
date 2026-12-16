@@ -7,9 +7,75 @@ extern uint32_t kmalloc(uint32_t size);
 extern void kfree(void *ptr);
 extern uint64_t get_timer_ms_hires();
 extern void print_serial(const char *);
+extern void net_drain_nic(void);
 
 static void yield(void) {
-    __asm__ volatile("int $49");
+    net_drain_nic();
+    __asm__ volatile("sti\n\tnop\n\tint $49\n\tcli");
+}
+
+// ---- Wait bounding + recovery registry ----
+// All blocking waits below are bounded so a stalled peer (or an orphaned lock
+// held by a killed task) can never wedge the whole system.  Every mutex/mbox
+// is registered so hang_recover() (in src/kernel/hang.c) can reset them.
+#define LWIP_WAIT_MAX_MS 2000
+#define LWIP_MAX_TRACKED_LOCKS 64
+
+static sys_mutex_t *g_mutex_slots[LWIP_MAX_TRACKED_LOCKS];
+static int g_mutex_slot_count = 0;
+static sys_mbox_t *g_mbox_slots[LWIP_MAX_TRACKED_LOCKS];
+static int g_mbox_slot_count = 0;
+
+static void register_mutex(sys_mutex_t *mutex) {
+    if (g_mutex_slot_count < LWIP_MAX_TRACKED_LOCKS) {
+        g_mutex_slots[g_mutex_slot_count++] = mutex;
+    }
+}
+
+static void unregister_mutex(sys_mutex_t *mutex) {
+    for (int i = 0; i < g_mutex_slot_count; i++) {
+        if (g_mutex_slots[i] == mutex) {
+            g_mutex_slots[i] = g_mutex_slots[--g_mutex_slot_count];
+            return;
+        }
+    }
+}
+
+static void register_mbox(sys_mbox_t *mbox) {
+    if (g_mbox_slot_count < LWIP_MAX_TRACKED_LOCKS) {
+        g_mbox_slots[g_mbox_slot_count++] = mbox;
+    }
+}
+
+static void unregister_mbox(sys_mbox_t *mbox) {
+    for (int i = 0; i < g_mbox_slot_count; i++) {
+        if (g_mbox_slots[i] == mbox) {
+            g_mbox_slots[i] = g_mbox_slots[--g_mbox_slot_count];
+            return;
+        }
+    }
+}
+
+// Reset every registered lock so blocked callers can proceed (and then error
+// out via their own timeouts). IRQ-safe. Called by the hang watchdog.
+void lwip_recover(void) {
+    for (int i = 0; i < g_mbox_slot_count; i++) {
+        sys_mbox_t *mbox = g_mbox_slots[i];
+        if (mbox && *mbox) {
+            __atomic_clear(&((*mbox)->lock), __ATOMIC_RELEASE);
+            (*mbox)->head = 0;
+            (*mbox)->tail = 0;
+            if ((*mbox)->sem) {
+                __atomic_store_n(&((*mbox)->sem->count), 0, __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+    for (int i = 0; i < g_mutex_slot_count; i++) {
+        sys_mutex_t *mutex = g_mutex_slots[i];
+        if (mutex && *mutex) {
+            __atomic_clear(&((*mutex)->locked), __ATOMIC_RELEASE);
+        }
+    }
 }
 
 u32_t sys_now(void) {
@@ -53,16 +119,20 @@ void sys_sem_signal(sys_sem_t *sem) {
 
 u32_t sys_arch_sem_wait(sys_sem_t *sem, u32_t timeout) {
     u32_t start_time = sys_now();
+    // Bound infinite waits so a never-signaled semaphore cannot hang the OS.
+    if (timeout == 0 || timeout > LWIP_WAIT_MAX_MS) {
+        timeout = LWIP_WAIT_MAX_MS;
+    }
     __atomic_add_fetch(&((*sem)->waiting), 1, __ATOMIC_SEQ_CST);
     
     while ((*sem)->count == 0) {
-        if (timeout != 0) {
-            if ((sys_now() - start_time) >= timeout) {
-                __atomic_sub_fetch(&((*sem)->waiting), 1, __ATOMIC_SEQ_CST);
-                return SYS_ARCH_TIMEOUT;
-            }
+        if ((sys_now() - start_time) >= timeout) {
+            __atomic_sub_fetch(&((*sem)->waiting), 1, __ATOMIC_SEQ_CST);
+            return SYS_ARCH_TIMEOUT;
         }
-        yield();
+        net_drain_nic();
+        extern void timer_wait(uint32_t ticks);
+        timer_wait(1);
     }
     
     __atomic_sub_fetch(&((*sem)->waiting), 1, __ATOMIC_SEQ_CST);
@@ -75,18 +145,27 @@ err_t sys_mutex_new(sys_mutex_t *mutex) {
     *mutex = (sys_mutex_t)kmalloc(sizeof(struct sys_mutex_t));
     if (*mutex == NULL) return ERR_MEM;
     (*mutex)->locked = 0;
+    register_mutex(mutex);
     return ERR_OK;
 }
 
 void sys_mutex_free(sys_mutex_t *mutex) {
     if (mutex && *mutex) {
+        unregister_mutex(mutex);
         kfree(*mutex);
         *mutex = NULL;
     }
 }
 
 void sys_mutex_lock(sys_mutex_t *mutex) {
+    u32_t start = sys_now();
     while (__atomic_test_and_set(&((*mutex)->locked), __ATOMIC_ACQUIRE)) {
+        // If the lock is held for too long it is almost certainly orphaned
+        // (the owner task died or stalled). Force-clear it and proceed.
+        if ((sys_now() - start) >= LWIP_WAIT_MAX_MS) {
+            __atomic_clear(&((*mutex)->locked), __ATOMIC_RELEASE);
+            break;
+        }
         yield();
     }
 }
@@ -106,12 +185,14 @@ err_t sys_mbox_new(sys_mbox_t *mbox, int size) {
     (*mbox)->lock = 0;
     
     sys_sem_new(&((*mbox)->sem), 0);
+    register_mbox(mbox);
     
     return ERR_OK;
 }
 
 void sys_mbox_free(sys_mbox_t *mbox) {
     if (mbox && *mbox) {
+        unregister_mbox(mbox);
         sys_sem_free(&((*mbox)->sem));
         kfree((*mbox)->messages);
         kfree(*mbox);
@@ -120,10 +201,16 @@ void sys_mbox_free(sys_mbox_t *mbox) {
 }
 
 void sys_mbox_post(sys_mbox_t *mbox, void *msg) {
+    u32_t start = sys_now();
     while (1) {
-        while (__atomic_test_and_set(&((*mbox)->lock), __ATOMIC_ACQUIRE)) yield();
+        while (__atomic_test_and_set(&((*mbox)->lock), __ATOMIC_ACQUIRE)) {
+            if ((sys_now() - start) >= LWIP_WAIT_MAX_MS) return; // drop
+            yield();
+        }
         if ((((*mbox)->head + 1) % (*mbox)->size) == (*mbox)->tail) {
             __atomic_clear(&((*mbox)->lock), __ATOMIC_RELEASE);
+            // mbox full: wait for the consumer to drain, but never forever.
+            if ((sys_now() - start) >= LWIP_WAIT_MAX_MS) return; // drop
             yield();
         } else {
             (*mbox)->messages[(*mbox)->head] = msg;

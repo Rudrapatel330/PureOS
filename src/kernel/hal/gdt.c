@@ -31,15 +31,17 @@ typedef struct tss_entry {
 
 static tss_entry_t bsp_tss;
 static tss_entry_t *cpu_tss_entries[MAX_CPUS];
+static uint8_t bsp_ist1_stack[16384] __attribute__((aligned(16)));
 
 void gdt_set_gate(int num, uint64_t base, uint64_t limit, uint8_t access,
                   uint8_t gran);
 extern void tss_flush();
 extern uint64_t kernel_stack_top;
 
-static void init_tss_common(tss_entry_t *t, uint64_t rsp0) {
+static void init_tss_common(tss_entry_t *t, uint64_t rsp0, uint64_t ist1) {
   memset(t, 0, sizeof(tss_entry_t));
   t->rsp0 = rsp0;
+  t->ist1 = ist1;
   t->iomap_base = sizeof(tss_entry_t);
 }
 
@@ -70,7 +72,8 @@ void gdt_init_cpu(int cpu_num) {
 
   tss_entry_t *t = (tss_entry_t *)kmalloc(sizeof(tss_entry_t));
   uint64_t stack = (uint64_t)kmalloc(16384) + 16384;
-  init_tss_common(t, stack);
+  uint64_t ist1 = (uint64_t)kmalloc(16384) + 16384;
+  init_tss_common(t, stack, ist1);
   cpu_tss_entries[cpu_num] = t;
   cpu_cores[cpu_num].tss = t;
 
@@ -96,7 +99,8 @@ void gdt_init() {
   gdt_set_gate(3, 0, 0xFFFFFFFF, 0xFA, 0xAF);
   gdt_set_gate(4, 0, 0xFFFFFFFF, 0xF2, 0xAF);
 
-  init_tss_common(&bsp_tss, (uint64_t)&kernel_stack_top);
+  init_tss_common(&bsp_tss, (uint64_t)&kernel_stack_top,
+                  (uint64_t)(bsp_ist1_stack + sizeof(bsp_ist1_stack)));
   cpu_tss_entries[0] = &bsp_tss;
   cpu_cores[0].tss = &bsp_tss;
 

@@ -53,5 +53,6 @@ extern uint32_t bga_bpp;
 extern int bga_current_page;
 
 void bga_wait_vsync(void);
+int bga_get_vblank_status(void);
 
 #endif

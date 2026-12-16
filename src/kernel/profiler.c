@@ -28,6 +28,9 @@ void profiler_init(void) {
   enabled = 0;
 }
 
+int profiler_is_enabled(void) { return enabled; }
+
+
 void profiler_enable(int enable) {
   enabled = enable;
   if (enable) {

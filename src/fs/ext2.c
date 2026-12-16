@@ -1,5 +1,5 @@
 #include "ext2.h"
-#include "../drivers/ata.h"
+#include "../drivers/disk.h"
 #include "../kernel/heap.h"
 #include "../kernel/string.h"
 #include "vfs.h"
@@ -26,8 +26,7 @@ static int ext2_read_block(uint32_t block, uint8_t *buf) {
       extern int ata2_read_sector(uint32_t lba, uint8_t *buffer);
       ata2_read_sector(start_sector + i, buf + (i * 512));
     } else {
-      extern int ata_read_sector(uint32_t lba, uint8_t *buffer);
-      ata_read_sector(start_sector + i, buf + (i * 512));
+      disk_read_sector(start_sector + i, buf + (i * 512));
     }
   }
   return 1;
@@ -292,9 +291,8 @@ int ext2_init(void) {
       ata2_read_sector(2, buffer);
       ata2_read_sector(3, buffer + 512);
     } else {
-      extern int ata_read_sector(uint32_t lba, uint8_t *buffer);
-      ata_read_sector(2, buffer);
-      ata_read_sector(3, buffer + 512);
+      disk_read_sector(2, buffer);
+      disk_read_sector(3, buffer + 512);
     }
     // Ext2 sb is 1024 bytes, spans LBA 2 and 3 potentially
 

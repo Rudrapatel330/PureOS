@@ -139,7 +139,14 @@ static void chat_draw(window_t *win) {
     int input_y = win->height - 40;
     winmgr_fill_rect(win, chat_x, input_y, chat_w - 60, 30, th->input_bg);
     winmgr_draw_rect(win, chat_x, input_y, chat_w - 60, 30, th->border);
-    winmgr_draw_text(win, chat_x + 10, input_y + 8, s->input_buf, th->fg);
+    winmgr_draw_text_mono(win, chat_x + 10, input_y + 8, s->input_buf, th->fg);
+
+    // Blinking cursor
+    extern uint32_t get_timer_ticks(void);
+    if ((get_timer_ticks() / 20) % 2 == 0) {
+        int cur_x = chat_x + 10 + winmgr_measure_text_mono(s->input_buf);
+        winmgr_fill_rect(win, cur_x, input_y + 6, 2, 18, th->fg);
+    }
 
     // Send Button
     winmgr_fill_rect(win, win->width - 60, input_y, 50, 30, th->accent);
@@ -376,6 +383,7 @@ void chat_init(void) {
 
     win->user_data = s;
     win->app_type = 15; // APP_CHAT
+    winmgr_set_window_size_limits(win, 400, 320, 0, 0);
     win->draw = (void (*)(void *))chat_draw;
     win->on_key = (void (*)(void *, int, char))chat_on_key;
     win->on_mouse = (void (*)(void *, int, int, int))chat_on_mouse;

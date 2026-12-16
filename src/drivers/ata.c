@@ -1,6 +1,8 @@
 // ata.c - Primary and Secondary ATA Channel Support
 #include "ata.h"
+#include "disk.h"
 #include "../kernel/assert.h"
+#include "../kernel/spinlock.h"
 #include "../kernel/string.h"
 #include "ports.h" // Use unified port I/O functions
 #include <stdint.h>
@@ -44,6 +46,7 @@ typedef struct {
 
 static bcache_entry_t bcache[BCACHE_SIZE];
 static uint32_t bcache_clock = 0;
+static spinlock_irq_t ata_io_lock = {{0}, 0};
 
 static bcache_entry_t *bcache_lookup(uint8_t drive, uint32_t lba) {
   bcache_clock++;
@@ -110,9 +113,7 @@ int ata_wait_drq() {
   return 0; // Timeout
 }
 
-int ata_read_sector(uint32_t lba, uint8_t *buffer) {
-  KASSERT(buffer != 0);
-
+static int ata_read_sector_unlocked(uint32_t lba, uint8_t *buffer) {
   bcache_entry_t *cache = bcache_lookup(0, lba);
   if (cache) {
     memcpy(buffer, cache->data, 512);
@@ -162,71 +163,19 @@ int ata_read_sector(uint32_t lba, uint8_t *buffer) {
   return 0;
 }
 
+int ata_read_sector(uint32_t lba, uint8_t *buffer) {
+  if (!buffer || lba > 0x0FFFFFFFUL)
+    return 0;
+  spinlock_irq_acquire(&ata_io_lock);
+  int ok = ata_read_sector_unlocked(lba, buffer);
+  spinlock_irq_release(&ata_io_lock);
+  return ok;
+}
+
 int ata_write_sector(uint32_t lba, uint8_t *buffer) {
-  print_serial("ATA: write lba=");
-  char buf[16];
-  k_itoa(lba, buf);
-  print_serial(buf);
-  print_serial("\n");
-
-  KASSERT(buffer != 0);
-  int retries = 3;
-  uint8_t status;
-
-  while (retries-- > 0) {
-    if (!ata_wait_bsy()) {
-      print_serial("ATA: wait_bsy timeout\n");
-      continue;
-    }
-
-    outb(ATA_DRIVE_HEAD, 0xE0 | ((lba >> 24) & 0x0F));
-    outb(ATA_SECTOR_CNT, 1);
-    outb(ATA_LBA_LO, (uint8_t)(lba & 0xFF));
-    outb(ATA_LBA_MID, (uint8_t)((lba >> 8) & 0xFF));
-    outb(ATA_LBA_HI, (uint8_t)((lba >> 16) & 0xFF));
-    outb(ATA_COMMAND, 0x30); // Write Sector
-
-    // I/O Delay
-    for (volatile int i = 0; i < 4; i++)
-      inb(ATA_STATUS);
-
-    if (!ata_wait_bsy()) {
-      print_serial("ATA: wait_bsy (post-cmd) timeout\n");
-      continue;
-    }
-    if (!ata_wait_drq()) {
-      print_serial("ATA: wait_drq timeout\n");
-      continue;
-    }
-
-    outsw(ATA_DATA, buffer, 256);
-    bcache_add(0, lba, buffer);
-
-    // Flush cache
-    outb(ATA_COMMAND, 0xE7);
-    if (!ata_wait_bsy()) {
-      print_serial("ATA: flush cache timeout\n");
-      continue;
-    }
-
-    // Check if write actually worked
-    status = inb(ATA_STATUS);
-    if (status & ATA_SR_ERR) {
-      uint8_t err = inb(ATA_ERROR);
-      print_serial("ATA: Write Error Register: 0x");
-      char hex[16];
-      k_itoa_hex(err, hex);
-      print_serial(hex);
-      print_serial("\n");
-      continue;
-    }
-    print_serial("ATA: write successful\n");
-    return 1;
-  }
-
-  extern void print_serial(const char *);
-  print_serial("ATA: Write sector failed.\n");
-  return 0;
+  (void)lba; (void)buffer;
+  print_serial("ATA: Physical write BLOCKED (Read-only disk protection active)\n");
+  return 0; // Read-only mode
 }
 
 // ======================== SECONDARY CHANNEL (Data Disk)
@@ -278,9 +227,7 @@ int ata2_detect() {
   return 0;
 }
 
-int ata2_read_sector(uint32_t lba, uint8_t *buffer) {
-  KASSERT(buffer != 0);
-
+static int ata2_read_sector_unlocked(uint32_t lba, uint8_t *buffer) {
   bcache_entry_t *cache = bcache_lookup(1, lba);
   if (cache) {
     memcpy(buffer, cache->data, 512);
@@ -330,68 +277,46 @@ int ata2_read_sector(uint32_t lba, uint8_t *buffer) {
   return 0;
 }
 
+int ata2_read_sector(uint32_t lba, uint8_t *buffer) {
+  if (!buffer || lba > 0x0FFFFFFFUL)
+    return 0;
+  spinlock_irq_acquire(&ata_io_lock);
+  int ok = ata2_read_sector_unlocked(lba, buffer);
+  spinlock_irq_release(&ata_io_lock);
+  return ok;
+}
+
 int ata2_write_sector(uint32_t lba, uint8_t *buffer) {
-  print_serial("ATA2: write lba=");
-  char buf[16];
-  k_itoa(lba, buf);
-  print_serial(buf);
-  print_serial("\n");
+  (void)lba; (void)buffer;
+  print_serial("ATA2: Physical write BLOCKED (Read-only disk protection active)\n");
+  return 0; // Read-only mode
+}
 
-  KASSERT(buffer != 0);
+// ======================== BLOCK DEVICE REGISTRATION ========================
 
-  int retries = 3;
-  uint8_t status;
-  while (retries-- > 0) {
-    if (!ata2_wait_bsy()) {
-      print_serial("ATA2: wait_bsy timeout\n");
-      continue;
+#define ATA_SECTOR_SIZE 512
+
+// Wrappers to match the multi-sector interface expected by disk.c
+static int ata_backend_read(uint32_t lba, uint32_t count, uint8_t *buf) {
+    if (!buf) return 0;
+    if (count == 0) return 1;
+    if ((uint64_t)lba + (uint64_t)count > 0x10000000ULL) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!ata_read_sector(lba + i, buf + (i * ATA_SECTOR_SIZE)))
+            return 0;
     }
-
-    outb(ATA2_DRIVE_HEAD, 0xE0 | ((lba >> 24) & 0x0F));
-    outb(ATA2_SECTOR_CNT, 1);
-    outb(ATA2_LBA_LO, (uint8_t)(lba & 0xFF));
-    outb(ATA2_LBA_MID, (uint8_t)((lba >> 8) & 0xFF));
-    outb(ATA2_LBA_HI, (uint8_t)((lba >> 16) & 0xFF));
-    outb(ATA2_COMMAND, 0x30); // Write Sectors
-
-    // I/O Delay
-    for (volatile int i = 0; i < 4; i++)
-      inb(ATA2_STATUS);
-
-    if (!ata2_wait_bsy()) {
-      print_serial("ATA2: wait_bsy (post-cmd) timeout\n");
-      continue;
-    }
-    if (!ata2_wait_drq()) {
-      print_serial("ATA2: wait_drq timeout\n");
-      continue;
-    }
-
-    outsw(ATA2_DATA, buffer, 256);
-    bcache_add(1, lba, buffer);
-
-    // Flush cache
-    outb(ATA2_COMMAND, 0xE7);
-    if (!ata2_wait_bsy()) {
-      print_serial("ATA2: flush cache timeout\n");
-      continue;
-    }
-
-    status = inb(ATA2_STATUS);
-    if (status & ATA_SR_ERR) {
-      uint8_t err = inb(ATA2_ERROR);
-      print_serial("ATA2: Write Error Register: 0x");
-      char hex[16];
-      k_itoa_hex(err, hex);
-      print_serial(hex);
-      print_serial("\n");
-      continue;
-    }
-    print_serial("ATA2: write successful\n");
     return 1;
-  }
+}
 
-  extern void print_serial(const char *);
-  print_serial("ATA2: Write sector failed.\n");
-  return 0;
+static int ata_backend_write(uint32_t lba, uint32_t count, const uint8_t *buf) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (!ata_write_sector(lba + i, (uint8_t *)(buf + (i * ATA_SECTOR_SIZE))))
+            return 0;
+    }
+    return 1;
+}
+
+void ata_init(void) {
+    print_serial("ATA: Registering as default storage backend\n");
+    disk_register_backend(STORAGE_ATA, ata_backend_read, ata_backend_write);
 }

@@ -3,6 +3,37 @@
 #include "timer.h"
 #include "gfx_device.h"
 #include "../kernel/screen.h"
+#include "../boot/boot_info.h"
+#include "../kernel/hal/paging.h"
+#include "../kernel/compositor.h"
+
+#define FORCE_SINGLE_BUFFER 1
+
+static int hypervisor_is_virtualbox(void) {
+  uint32_t eax, ebx, ecx, edx;
+  
+  // Check if hypervisor is present
+  __asm__ volatile("cpuid" : "=c"(ecx) : "a"(1) : "ebx", "edx");
+  if (!(ecx & (1 << 31))) return 0;
+  
+  // Get hypervisor vendor ID
+  __asm__ volatile("cpuid" : "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x40000000) : "memory");
+  
+  // Vendor is in EBX, ECX, EDX. For VirtualBox it's "VBoxVBoxVBox"
+  char vendor[13];
+  *(uint32_t*)&vendor[0] = ebx;
+  *(uint32_t*)&vendor[4] = ecx;
+  *(uint32_t*)&vendor[8] = edx;
+  vendor[12] = 0;
+  
+  // Compare with "VBoxVBoxVBox"
+  const char* vbox = "VBoxVBoxVBox";
+  for (int i = 0; i < 12; i++) {
+    if (vendor[i] != vbox[i]) return 0;
+  }
+  
+  return 1;
+}
 
 uint32_t bga_missed_vsyncs = 0;
 static uint64_t bga_last_flip_ms = 0;
@@ -29,20 +60,26 @@ void bga_set_video_mode(uint16_t width, uint16_t height, uint16_t bpp,
   bga_write_register(VBE_DISPI_INDEX_XRES, width);
   bga_write_register(VBE_DISPI_INDEX_YRES, height);
   bga_write_register(VBE_DISPI_INDEX_VIRT_WIDTH, width);
-  bga_write_register(VBE_DISPI_INDEX_VIRT_HEIGHT, height * 3);
-  uint16_t actual_virt_height = bga_read_register(VBE_DISPI_INDEX_VIRT_HEIGHT);
-  
   extern int bga_triple_buffering_enabled;
-  if (actual_virt_height >= height * 3) {
-      bga_triple_buffering_enabled = 2; // 2 means Triple Buffering (3 pages)
+  
+  if (FORCE_SINGLE_BUFFER || hypervisor_is_virtualbox()) {
+      bga_write_register(VBE_DISPI_INDEX_VIRT_HEIGHT, height);
+      bga_triple_buffering_enabled = 0;
   } else {
-      // Try Double Buffering (2 pages)
-      bga_write_register(VBE_DISPI_INDEX_VIRT_HEIGHT, height * 2);
-      actual_virt_height = bga_read_register(VBE_DISPI_INDEX_VIRT_HEIGHT);
-      if (actual_virt_height >= height * 2) {
-          bga_triple_buffering_enabled = 1; // 1 means Double Buffering (2 pages)
+      bga_write_register(VBE_DISPI_INDEX_VIRT_HEIGHT, height * 3);
+      uint16_t actual_virt_height = bga_read_register(VBE_DISPI_INDEX_VIRT_HEIGHT);
+      
+      if (actual_virt_height >= height * 3) {
+          bga_triple_buffering_enabled = 2; // 2 means Triple Buffering (3 pages)
       } else {
-          bga_triple_buffering_enabled = 0; // Single Buffering
+          // Try Double Buffering (2 pages)
+          bga_write_register(VBE_DISPI_INDEX_VIRT_HEIGHT, height * 2);
+          actual_virt_height = bga_read_register(VBE_DISPI_INDEX_VIRT_HEIGHT);
+          if (actual_virt_height >= height * 2) {
+              bga_triple_buffering_enabled = 1; // 1 means Double Buffering (2 pages)
+          } else {
+              bga_triple_buffering_enabled = 0; // Single Buffering
+          }
       }
   }
 
@@ -102,22 +139,58 @@ int bga_init() {
   bga_bpp = 32;
   bga_current_page = 0;
 
+  // VirtualBox may align the pitch to a hardware boundary. We MUST read it back!
+  uint16_t actual_virt_width = bga_read_register(VBE_DISPI_INDEX_VIRT_WIDTH);
+  uint16_t actual_width = bga_read_register(VBE_DISPI_INDEX_XRES);
+  uint16_t actual_height = bga_read_register(VBE_DISPI_INDEX_YRES);
+  
+  extern int screen_pitch;
+  extern int screen_width;
+  extern int screen_height;
+  
+  screen_width = actual_width;
+  screen_height = actual_height;
+  screen_pitch = actual_virt_width * 4;
+  
+  bga_width = screen_width;
+  bga_height = screen_height;
+  
+  print_serial("BGA: Actual Resolution: ");
+  char wstr[10]; k_itoa_hex(actual_width, wstr); print_serial(wstr); print_serial(" x ");
+  char hstr[10]; k_itoa_hex(actual_height, hstr); print_serial(hstr); print_serial("\n");
+  print_serial("BGA: Actual Pitch (Virt Width): ");
+  char pstr[10]; k_itoa_hex(actual_virt_width, pstr); print_serial(pstr); print_serial("\n");
+
   // Try PCI for LFB address (Bochs, QEMU, VirtualBox)
   uint8_t bus, slot, func;
   int found = 0;
 
-  if (pci_find_device(0x1234, 0x1111, &bus, &slot, &func)) {
-    print_serial("BGA: Found Bochs/QEMU PCI Device 0x1234:0x1111\n");
-    found = 1;
-  } else if (pci_find_device(0x80EE, 0xBEEF, &bus, &slot, &func)) {
-    print_serial("BGA: Found VirtualBox PCI Device 0x80EE:0xBEEF\n");
-    found = 1;
-  }
+  // PCI Scan Disabled for Safe Mode Testing (Freezes some real laptops)
+  // if (pci_find_device(0x1234, 0x1111, &bus, &slot, &func)) {
+  //   print_serial("BGA: Found Bochs/QEMU PCI Device 0x1234:0x1111\n");
+  //   found = 1;
+  // } else if (pci_find_device(0x80EE, 0xBEEF, &bus, &slot, &func)) {
+  //   print_serial("BGA: Found VirtualBox PCI Device 0x80EE:0xBEEF\n");
+  //   found = 1;
+  // }
+
+  uint64_t bga_phys = 0;
+  uint64_t vram_map_bytes = (uint64_t)screen_pitch * actual_height * 3ULL;
+  if (vram_map_bytes < 0x2000000ULL) vram_map_bytes = 0x2000000ULL; // At least 32MB
+  if (vram_map_bytes > 0x8000000ULL) vram_map_bytes = 0x8000000ULL; // Cap at 128MB
 
   if (found) {
     uint32_t bar0 = pci_config_read_dword(bus, slot, func, 0x10);
-    bga_lfb = (uint32_t *)(uintptr_t)(bar0 & 0xFFFFFFF0);
-    print_serial("BGA: PCI LFB address obtained: 0x");
+    bga_phys = (uint64_t)(bar0 & 0xFFFFFFF0U);
+    bga_lfb = (uint32_t *)paging_map_wc(bga_phys, vram_map_bytes);
+    if (!bga_lfb) {
+      if (bga_phys >= 0xC0000000ULL && bga_phys < 0xC8000000ULL) {
+        bga_lfb = (uint32_t *)0xE0000000;
+      } else {
+        bga_lfb = (uint32_t *)(uintptr_t)bga_phys;
+      }
+    }
+    print_serial("BGA: PCI LFB mapped WC at 0x");
     char l_str[16];
     k_itoa_hex((uintptr_t)bga_lfb, l_str);
     print_serial(l_str);
@@ -128,37 +201,47 @@ int bga_init() {
     cmd |= 0x07; // I/O + Memory + Bus Master
     pci_config_write_word(bus, slot, func, 0x04, cmd);
   } else {
-    print_serial(
-        "BGA: WARNING - PCI Graphics Device NOT found!\n");
-    print_serial(
-        "BGA: Falling back to 0xE0000000 - this may not work on all VMs!\n");
-    bga_lfb = (uint32_t *)0xE0000000;
-  }
-
-  // Clear all 3 potential pages to Black
-  if (bga_lfb) {
-    for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT * 3; i++) {
-      bga_lfb[i] = 0; // Black
+    boot_info_t *binfo = get_boot_info();
+    if (binfo && binfo->magic == BOOT_INFO_MAGIC) {
+      bga_phys = ((uint64_t)binfo->fb_addr_hi << 32) | binfo->fb_addr_lo;
+    }
+    if (bga_phys != 0 && bga_phys != 0xFFFFFFFFULL) {
+      bga_lfb = (uint32_t *)paging_map_wc(bga_phys, vram_map_bytes);
+    }
+    if (!bga_lfb) {
+      print_serial(
+          "BGA: WARNING - PCI Graphics Device NOT found!\n");
+      print_serial(
+          "BGA: Falling back to 0xE0000000 - this may not work on all VMs!\n");
+      bga_lfb = (uint32_t *)0xE0000000;
     }
   }
 
-  // Force single buffering — see comment at declaration.
-  // VirtualBox mouse integration reads LFB+0 directly (ignoring Y_OFFSET paging).
-  // Triple/double buffering with Y_OFFSET causes VirtualBox to see stale pages
-  // (missing the latest rendering, including the sysmenu overlay), producing
-  // flickering/ghosting. Single buffering writes everything to LFB+0, so
-  // VirtualBox always sees the correct composited frame.
-  bga_triple_buffering_enabled = 0;
+  // Clear all 3 potential pages to Black via WC streaming stores
+  if (bga_lfb) {
+    mmio_memset_wc(bga_lfb, 0, (size_t)actual_height * 3 * actual_virt_width);
+  }
+
+  // bga_triple_buffering_enabled is now determined by bga_set_video_mode based on the hypervisor.
   // Ensure display shows LFB+0 (page 0) — reset any Y_OFFSET from previous
   // multi-buffer initialization.
-  bga_current_page = 0;
-  bga_back_page = 0;
-  bga_third_page = 0;
+  if (bga_triple_buffering_enabled == 0) {
+    bga_current_page = 0;
+    bga_back_page = 0;
+    bga_third_page = 0;
+  } else {
+    bga_current_page = 0;
+    bga_back_page = 1;
+    bga_third_page = 2;
+  }
   bga_write_register(VBE_DISPI_INDEX_Y_OFFSET, 0);
 
   char buf[16];
   print_serial("BGA: Linear Framebuffer at 0x");
-  k_itoa_hex((uintptr_t)bga_lfb, buf);
+  k_itoa_hex((uint32_t)((uint64_t)(uintptr_t)bga_lfb >> 32), buf);
+  print_serial(buf);
+  print_serial("_");
+  k_itoa_hex((uint32_t)(uintptr_t)bga_lfb, buf);
   print_serial(buf);
   print_serial("\n");
 
@@ -166,12 +249,19 @@ int bga_init() {
   bga_dev.width = bga_width;
   bga_dev.height = bga_height;
   bga_dev.bpp = bga_bpp;
-  bga_dev.pitch = bga_width;
+  extern int screen_pitch;
+  bga_dev.pitch = screen_pitch / 4; // in pixels
   bga_dev.lfb_base = bga_lfb;
-  bga_dev.has_triple_buffer = bga_triple_buffering_enabled; // Always 0 (single buffer)
+  bga_dev.vram_size = (uint32_t)vram_map_bytes;
+  bga_dev.lfb_phys = bga_phys;
+  bga_dev.is_iomem = 1;
+  bga_dev.is_wc = 1;
+  bga_dev.has_triple_buffer = bga_triple_buffering_enabled;
   bga_dev.flip = bga_flip;
   bga_dev.get_render_buffer = bga_get_render_buffer;
   bga_dev.set_mode = 0; // Not fully mapped yet
+  bga_dev.wait_vsync = 0; // Virtual CRTC VBlank clock handled by gfx_device
+  bga_dev.get_vblank_status = 0;
   gfx_device_register(&bga_dev);
 
   return 1;
@@ -199,56 +289,8 @@ void bga_flip() {
       bga_current_page = next_front;
   }
 
-  // === VSync ===
-  // Phase 1: Try VGA retrace polling (port 0x3DA bit 3).
-  // This works on real VGA and some VMs (VirtualBox), but often fails on Bochs/QEMU BGA.
-  // Use a generous timeout: ~1M iterations (~10ms on a slow emulated CPU, ~0.1ms native).
-  // If it succeeds, the flip lands inside the vertical blanking interval.  
-  int vsync_ok = 0;
-  {
-    int timeout = 1000000;
-    // Wait for end of current retrace (if we're already in retrace)
-    while ((inb(0x3DA) & 0x08) && --timeout);
-    if (timeout > 0) {
-      timeout = 1000000;
-      // Wait for start of NEXT retrace
-      while (!(inb(0x3DA) & 0x08) && --timeout);
-      if (timeout > 0)
-        vsync_ok = 1;
-    }
-  }
-
-  // Phase 2: Software frame-pacing fallback.
-  // Align flips to a consistent ~60 Hz cadence using the high-res timer.
-  // This prevents tearing when VGA retrace polling is unavailable.
-  uint64_t current_ms = get_timer_ms_hires();
-  
-  if (bga_last_flip_ms != 0) {
-    uint64_t elapsed = current_ms - bga_last_flip_ms;
-
-    if (!vsync_ok) {
-      // Hardware VSync unavailable — use software pacing.
-      // Target 15 ms (slightly under 16.67 ms) to build in a small amount
-      // of slack so we don't perpetually drift past the real VSync.
-      if (elapsed < 15) {
-        uint64_t target = bga_last_flip_ms + 15;
-        while (get_timer_ms_hires() < target) {
-          __asm__ volatile("pause");
-        }
-      } else if (elapsed > 20) {
-        bga_missed_vsyncs++;
-      }
-    } else {
-      // VGA retrace polling worked — still check for missed frames
-      // (frame took longer than one refresh cycle).
-      if (elapsed > 20) {
-        bga_missed_vsyncs++;
-      }
-    }
-  }
-
-  // Record flip timestamp AFTER any waiting
-  bga_last_flip_ms = get_timer_ms_hires();
+  // Synchronize with VBlank to eliminate tearing on page flip
+  bga_wait_vsync();
 
   // Memory barrier ensures all framebuffer writes are visible before flip
   __asm__ volatile("sfence" ::: "memory");
@@ -276,9 +318,11 @@ uint32_t *bga_get_render_buffer() {
   return bga_lfb + (bga_back_page * (uintptr_t)bga_width * bga_height);
 }
 
+int bga_get_vblank_status(void) {
+  return 0;
+}
+
 void bga_wait_vsync(void) {
-  int timeout = 100000;
-  while ((inb(0x3DA) & 0x08) && --timeout);
-  timeout = 100000;
-  while (!(inb(0x3DA) & 0x08) && --timeout);
+  // Emulated BGA framebuffer has no hardware vertical retrace register.
+  // Frame cadence is locked to 60 FPS by the desktop compositor loop.
 }

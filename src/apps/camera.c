@@ -8,6 +8,10 @@
 extern int ui_dirty;
 extern void print_serial(const char *);
 
+/* Non-zero while at least one Camera window is open (kept in the driver so
+   camera_update() can skip its test-pattern work when nobody can see it). */
+int camera_app_visible = 0;
+
 typedef struct {
   camera_ctx_t *cam_ctx;
   int is_active;
@@ -60,11 +64,13 @@ static void camera_on_close(void *w) {
     kfree(state);
     win->user_data = NULL;
   }
+  camera_app_visible = 0;
 }
 
 void camera_app_init() {
   window_t *win = winmgr_create_window(-1, -1, 360, 320, "Camera");
   if (!win) return;
+  winmgr_set_window_size_limits(win, 360, 320, 0, 0);
 
   camera_app_state_t *state = kmalloc(sizeof(camera_app_state_t));
   memset(state, 0, sizeof(camera_app_state_t));
@@ -82,12 +88,14 @@ void camera_app_init() {
 
 void camera_app_update() {
   extern window_t windows[];
+  camera_app_visible = 0;
   for (int i = 0; i < MAX_WINDOWS; i++) {
-    if (windows[i].draw == camera_draw_cb) {
+    if (windows[i].id != 0 && windows[i].draw == camera_draw_cb) {
+      camera_app_visible = 1;
       camera_app_state_t *state = (camera_app_state_t *)windows[i].user_data;
       if (state && state->is_active && state->cam_ctx) {
         windows[i].needs_redraw = 1;
-        ui_dirty = 1;
+        WIN_DIRTY(&windows[i]);
       }
     }
   }

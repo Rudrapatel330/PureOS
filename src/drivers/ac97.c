@@ -1,5 +1,8 @@
 #include "ac97.h"
+#include "sound/audio.h"
 #include "../kernel/hal/isr.h"
+#include "../kernel/hal/acpi.h"
+#include "../kernel/hal/ioapic_rust.h"
 #include "../kernel/heap.h"
 #include "../kernel/string.h"
 #include "ports.h"
@@ -7,6 +10,9 @@
 extern void print_serial(const char *str);
 extern void k_itoa(int n, char *s);
 extern void k_itoa_hex(uint32_t n, char *s);
+extern int get_current_task_id(void);
+
+static int ac97_capture_owner = 0;
 
 static uint32_t ac97_nambar = 0;
 static uint32_t ac97_nabmbar = 0;
@@ -35,6 +41,17 @@ static volatile uint32_t ac97_po_write_pos = 0;
 static int ac97_po_running = 0;
 static uint8_t ac97_po_last_civ = 0;  // Tracks last processed CIV for progress
 
+uint32_t ac97_large_pcm_remaining = 0;
+uint32_t ac97_large_pcm_total = 0;
+const uint16_t *ac97_large_pcm_data = 0;
+
+// Accurate playback position tracking
+// Tracks samples actually played by hardware (completed BDL entries)
+uint32_t ac97_samples_played = 0;
+// BDL entry sizes so we know how many samples each completed entry had
+uint32_t ac97_bdl_entry_samples[32];
+int ac97_bdl_entry_count = 0;
+
 static void irq_unmask(uint8_t irq) {
     uint16_t port;
     uint8_t value;
@@ -48,73 +65,109 @@ static void irq_unmask(uint8_t irq) {
     outb(port, value);
 }
 
-uint64_t ac97_handler(registers_t *regs) {
-    uint16_t pi_sr = inw(ac97_nabmbar + AC97_PI_SR);
+static volatile int ac97_poll_lock = 0;
+
+void ac97_poll(void) {
+    if (ac97_nabmbar == 0 || !ac97_po_bdl) return;
+
+    // Save interrupt state and disable interrupts to prevent deadlock with ac97_handler
+    uint64_t rflags;
+    __asm__ volatile("pushfq\npop %0\ncli" : "=r"(rflags) : : "memory");
+
+    if (__sync_lock_test_and_set(&ac97_poll_lock, 1)) {
+        __asm__ volatile("push %0\npopfq" : : "r"(rflags) : "memory");
+        return;
+    }
+
     uint16_t po_sr = inw(ac97_nabmbar + AC97_PO_SR);
-    
-    if (pi_sr & (AC97_SR_BCIS | AC97_SR_LVBCI | AC97_SR_FIFOE)) {
-        outw(ac97_nabmbar + AC97_PI_SR, pi_sr & 0x1E); 
-    }
-    if (po_sr & (AC97_SR_BCIS | AC97_SR_LVBCI | AC97_SR_FIFOE)) {
+    if (po_sr & 0x1E) {
         outw(ac97_nabmbar + AC97_PO_SR, po_sr & 0x1E);
-        
-        extern uint32_t ac97_large_pcm_remaining;
-        extern const uint16_t *ac97_large_pcm_data;
-        extern uint32_t ac97_samples_played;
-        
-        // Track completed BDL entries - CIV advanced past completed entries
-        // The interrupt fires when a BDL entry completes, so we accumulate
-        // the samples from completed entries
-        {
-            uint8_t civ = inb(ac97_nabmbar + AC97_PO_CIV);
-            extern uint32_t ac97_bdl_entry_samples[32];
-            extern int ac97_bdl_entry_count;
-            
-            // Count completed entries between last tracked CIV and current civ
-            while (ac97_po_last_civ != civ) {
-                if (ac97_po_last_civ < (uint8_t)ac97_bdl_entry_count) {
-                    ac97_samples_played += ac97_bdl_entry_samples[ac97_po_last_civ];
-                }
-                if (ac97_po_running) {
-                    uint32_t chunk_size = AC97_PO_RING_SIZE / AC97_BDL_ENTRIES;
-                    memset(ac97_po_ring + (ac97_po_last_civ * chunk_size), 0, chunk_size);
-                }
-                ac97_po_last_civ = (ac97_po_last_civ + 1) % AC97_BDL_ENTRIES;
-            }
+    }
+
+    // 1. Advance ac97_samples_played based on CIV movement
+    uint8_t civ = inb(ac97_nabmbar + AC97_PO_CIV);
+    int civ_loops = 0;  // Safety: prevent infinite spin if CIV is corrupted
+    while (ac97_po_last_civ != civ && civ_loops < AC97_BDL_ENTRIES) {
+        if (ac97_po_last_civ < (uint8_t)ac97_bdl_entry_count) {
+            ac97_samples_played += ac97_bdl_entry_samples[ac97_po_last_civ];
+            ac97_bdl_entry_samples[ac97_po_last_civ] = 0;
         }
-        
-        if (ac97_large_pcm_remaining > 0) {
-            uint8_t civ = inb(ac97_nabmbar + AC97_PO_CIV);
-            uint8_t lvi = inb(ac97_nabmbar + AC97_PO_LVI);
-            
-            while (ac97_large_pcm_remaining > 0) {
-                uint8_t next_lvi = (lvi + 1) % AC97_BDL_ENTRIES;
-                if (next_lvi == civ) break; 
-                
-                uint32_t chunk = ac97_large_pcm_remaining;
-                if (chunk > 65534) chunk = 65534;
+        if (ac97_po_running) {
+            uint32_t chunk_size = AC97_PO_RING_SIZE / AC97_BDL_ENTRIES;
+            memset(ac97_po_ring + (ac97_po_last_civ * chunk_size), 0, chunk_size);
+        }
+        ac97_po_last_civ = (ac97_po_last_civ + 1) % AC97_BDL_ENTRIES;
+        civ_loops++;
+    }
 
-                ac97_po_bdl[next_lvi].addr = (uint32_t)(uintptr_t)ac97_large_pcm_data;
-                ac97_po_bdl[next_lvi].length = chunk;
-                ac97_po_bdl[next_lvi].flags = 0x8000;
-                
-                // Track this entry's size
-                extern uint32_t ac97_bdl_entry_samples[32];
-                extern int ac97_bdl_entry_count;
-                ac97_bdl_entry_samples[next_lvi] = chunk;
-                if (next_lvi >= (uint8_t)ac97_bdl_entry_count)
-                    ac97_bdl_entry_count = next_lvi + 1;
+    // 2. Refill BDL entries if large PCM has remaining data
+    if (ac97_large_pcm_remaining > 0) {
+        uint8_t lvi = inb(ac97_nabmbar + AC97_PO_LVI);
+        int added = 0;
 
-                ac97_large_pcm_data += chunk;
-                ac97_large_pcm_remaining -= chunk;
-                
-                lvi = next_lvi;
-                outb(ac97_nabmbar + AC97_PO_LVI, lvi);
+        while (ac97_large_pcm_remaining > 0) {
+            uint8_t next_lvi = (lvi + 1) % AC97_BDL_ENTRIES;
+            if (next_lvi == civ) break; // Ring buffer full
+
+            uint32_t chunk = ac97_large_pcm_remaining;
+            if (chunk > 65534) chunk = 65534;
+            chunk &= ~1; // Ensure even number of samples for stereo pairs
+            if (chunk == 0) break;
+
+            ac97_po_bdl[next_lvi].addr = (uint32_t)(uintptr_t)ac97_large_pcm_data;
+            ac97_po_bdl[next_lvi].length = chunk;
+            ac97_po_bdl[next_lvi].flags = AC97_BD_FLAGS_IOC;
+
+            ac97_bdl_entry_samples[next_lvi] = chunk;
+            if (next_lvi >= (uint8_t)ac97_bdl_entry_count)
+                ac97_bdl_entry_count = next_lvi + 1;
+
+            ac97_large_pcm_data += chunk;
+            ac97_large_pcm_remaining -= chunk;
+
+            lvi = next_lvi;
+            added++;
+        }
+
+        if (added > 0) {
+            outb(ac97_nabmbar + AC97_PO_LVI, lvi);
+        }
+
+        // Ensure DMA run bit is set, and restart DMA if it halted on LVI boundary
+        uint8_t cr = inb(ac97_nabmbar + AC97_PO_CR);
+        uint16_t sr = inw(ac97_nabmbar + AC97_PO_SR);
+        if (!(cr & 0x01) || (sr & AC97_SR_DCH)) {
+            outb(ac97_nabmbar + AC97_PO_CR, 0x01 | 0x10);
+        }
+    } else if (ac97_large_pcm_total > 0 && ac97_samples_played < ac97_large_pcm_total) {
+        // Check if finished final buffer
+        uint16_t sr = inw(ac97_nabmbar + AC97_PO_SR);
+        if ((sr & (AC97_SR_DCH | AC97_SR_CELV)) == (AC97_SR_DCH | AC97_SR_CELV)) {
+            uint16_t picb = inw(ac97_nabmbar + AC97_PO_PICB);
+            if (picb == 0 || picb <= 4) {
+                ac97_samples_played = ac97_large_pcm_total;
             }
-            
-            outb(ac97_nabmbar + AC97_PO_CR, inb(ac97_nabmbar + AC97_PO_CR) | 0x01);
         }
     }
+
+    __sync_lock_release(&ac97_poll_lock);
+    __asm__ volatile("push %0\npopfq" : : "r"(rflags) : "memory");
+}
+
+uint64_t ac97_handler(registers_t *regs) {
+    if (ac97_nabmbar != 0) {
+        // Clear Output status (playback) - prevents infinite PCI IRQ storm
+        uint16_t po_sr = inw(ac97_nabmbar + AC97_PO_SR);
+        if (po_sr & 0x1E) {
+            outw(ac97_nabmbar + AC97_PO_SR, po_sr & 0x1E);
+        }
+        // Clear Input status (capture)
+        uint16_t pi_sr = inw(ac97_nabmbar + AC97_PI_SR);
+        if (pi_sr & 0x1E) {
+            outw(ac97_nabmbar + AC97_PI_SR, pi_sr & 0x1E); 
+        }
+    }
+    ac97_poll();
     return (uint64_t)regs;
 }
 
@@ -138,6 +191,10 @@ static void wait_codec_ready() {
 }
 
 void ac97_init(uint32_t nambar, uint32_t nabmbar, uint8_t irq) {
+    static int ac97_initialized = 0;
+    if (ac97_initialized) return;
+    ac97_initialized = 1;
+
     print_serial("AC97: Initializing (Ultimate V5)...\n");
     ac97_nambar = nambar;
     ac97_nabmbar = nabmbar;
@@ -200,11 +257,35 @@ void ac97_init(uint32_t nambar, uint32_t nabmbar, uint8_t irq) {
 
     register_interrupt_handler(32 + irq, (isr_t)ac97_handler);
     irq_unmask(irq);
+
+    extern uint32_t io_apic_phys_addr;
+    if (io_apic_phys_addr && irq != 255) {
+        extern cpu_info_t cpus[];
+        rs_ioapic_route(irq, 32 + irq, cpus[0].apic_id, true, true);
+        rs_ioapic_set_mask(irq, false);
+    }
+
+    static const audio_ops_t ac97_audio_ops = {
+        .name = "Intel AC97",
+        .priority = AUDIO_PRIO_AC97,
+        .play_pcm = ac97_play_pcm,
+        .stream_pcm = ac97_stream_pcm,
+        .stop_playback = ac97_stop_playback,
+        .poll = ac97_poll,
+        .is_playback_done = ac97_is_playback_done,
+        .get_playback_progress = ac97_get_playback_progress,
+        .start_capture = ac97_start_capture,
+        .read_capture = ac97_read_capture,
+        .stop_capture = ac97_stop_capture,
+        .release_capture = ac97_release_capture,
+    };
+    audio_register_device(&ac97_audio_ops);
 }
 
 void ac97_start_capture(void *buffer, uint32_t size) {
     (void)buffer; (void)size;
     ac97_pi_last_civ = 0;
+    ac97_capture_owner = get_current_task_id();
     
     // Reset the PCM-In DMA engine
     outb(ac97_nabmbar + AC97_PI_CR, 0x02);
@@ -280,6 +361,18 @@ uint32_t ac97_read_capture(void *buffer, uint32_t size) {
 
 void ac97_stop_capture() {
     outb(ac97_nabmbar + AC97_PI_CR, 0); 
+    ac97_capture_owner = 0;
+}
+
+// Stop/clear the capture device if it is owned by `pid`. IRQ-safe: no
+// blocking calls, no heap allocation. Called from the hang watchdog, the
+// task reaper and the crash handler so a killed/crashed app cannot wedge
+// the shared capture DMA for the next app.
+void ac97_release_capture(int pid) {
+    if (ac97_capture_owner == pid) {
+        outb(ac97_nabmbar + AC97_PI_CR, 0);
+        ac97_capture_owner = 0;
+    }
 }
 
 // Rebuild BDL to map the entire ring buffer, split into 32 entries
@@ -355,25 +448,22 @@ void ac97_stream_pcm(const void *data, uint32_t size, uint32_t sample_rate, uint
     }
 }
 
-uint32_t ac97_large_pcm_remaining = 0;
-uint32_t ac97_large_pcm_total = 0;
-const uint16_t *ac97_large_pcm_data = 0;
-
-// Accurate playback position tracking
-// Tracks samples actually played by hardware (completed BDL entries)
-uint32_t ac97_samples_played = 0;
-// BDL entry sizes so we know how many samples each completed entry had
-uint32_t ac97_bdl_entry_samples[32];
-int ac97_bdl_entry_count = 0;
-
 void ac97_play_pcm(const void *data, uint32_t size, uint32_t sample_rate, uint8_t bits, uint8_t channels) {
     (void)bits; (void)channels;
+    if (ac97_nabmbar == 0 || !ac97_po_bdl) {
+        print_serial("AC97: Cannot play, hardware not initialized\n");
+        return;
+    }
     ac97_po_running = 0; // Mutually exclusive with streaming
 
     // Set Front DAC Rate
     if (sample_rate > 0) {
         ac97_write_mixer(0x2E, sample_rate);
     }
+
+    // Unmute mixer aggressively
+    ac97_write_mixer(0x02, 0x0000); // Master volume unmuted
+    ac97_write_mixer(0x18, 0x0000); // PCM Out unmuted
 
     uint32_t total_samples = size / 2; // assuming 16-bit
     ac97_large_pcm_total = total_samples;
@@ -391,6 +481,8 @@ void ac97_play_pcm(const void *data, uint32_t size, uint32_t sample_rate, uint8_
     while (ac97_large_pcm_remaining > 0 && bdl_idx < AC97_BDL_ENTRIES) {
         uint32_t chunk_samples = ac97_large_pcm_remaining;
         if (chunk_samples > 65534) chunk_samples = 65534;
+        chunk_samples &= ~1; // Ensure even number of samples for stereo pairs
+        if (chunk_samples == 0) break;
 
         ac97_po_bdl[bdl_idx].addr = (uint32_t)(uintptr_t)ac97_large_pcm_data;
         ac97_po_bdl[bdl_idx].length = chunk_samples;
@@ -413,34 +505,66 @@ void ac97_play_pcm(const void *data, uint32_t size, uint32_t sample_rate, uint8_
     outw(ac97_nabmbar + AC97_PO_SR, 0x1E); // Clear status
 
     outl(ac97_nabmbar + AC97_PO_BDBA, ac97_po_bdl_phys);
-    outb(ac97_nabmbar + AC97_PO_LVI, bdl_idx - 1);
+    outb(ac97_nabmbar + AC97_PO_LVI, bdl_idx > 0 ? (bdl_idx - 1) : 0);
     outb(ac97_nabmbar + AC97_PO_CR, 0x01 | 0x10); // Run + IOCE
+
+    print_serial("AC97: Large PCM playback started\n");
 }
 
 void ac97_get_playback_status(uint8_t *civ, uint16_t *picb, uint16_t *sr) {
-    if (civ) *civ = inb(ac97_nabmbar + AC97_PO_CIV);
-    if (picb) *picb = inw(ac97_nabmbar + AC97_PO_PICB);
-    if (sr) *sr = inw(ac97_nabmbar + AC97_PO_SR);
+    if (civ && ac97_nabmbar) *civ = inb(ac97_nabmbar + AC97_PO_CIV);
+    if (picb && ac97_nabmbar) *picb = inw(ac97_nabmbar + AC97_PO_PICB);
+    if (sr && ac97_nabmbar) *sr = inw(ac97_nabmbar + AC97_PO_SR);
+}
+
+void ac97_get_playback_progress(uint32_t *played_samples_out, uint32_t *total_samples_out) {
+    ac97_poll();
+    uint32_t played = ac97_samples_played;
+    uint8_t civ = 0;
+    uint16_t picb = 0;
+    ac97_get_playback_status(&civ, &picb, NULL);
+    if (played < ac97_large_pcm_total) {
+        uint32_t entry_len = ac97_bdl_entry_samples[civ % 32];
+        if (entry_len > picb) {
+            played += (entry_len - picb);
+        }
+    }
+    if (played > ac97_large_pcm_total) {
+        played = ac97_large_pcm_total;
+    }
+    if (played_samples_out) *played_samples_out = played;
+    if (total_samples_out) *total_samples_out = ac97_large_pcm_total;
 }
 
 int ac97_is_playback_done(void) {
-    uint16_t sr = inw(ac97_nabmbar + AC97_PO_SR);
-    // DCH (halted) + CELV (current equals last valid) = playback finished
-    return (sr & (AC97_SR_DCH | AC97_SR_CELV)) == (AC97_SR_DCH | AC97_SR_CELV);
+    if (ac97_nabmbar == 0 || !ac97_po_bdl) return 0;
+    ac97_poll();
+    if (ac97_large_pcm_remaining > 0) return 0;
+    if (ac97_large_pcm_total > 0 && ac97_samples_played < ac97_large_pcm_total) {
+        return 0;
+    }
+    if (ac97_large_pcm_total > 0 && ac97_samples_played >= ac97_large_pcm_total) {
+        return 1;
+    }
+    return 0;
 }
 
 void ac97_stop_playback(void) {
+    if (ac97_nabmbar == 0) return;
     // Stop the DMA engine
     outb(ac97_nabmbar + AC97_PO_CR, 0); 
+    outw(ac97_nabmbar + AC97_PO_SR, 0x1E); // Acknowledge any pending IRQs
     ac97_po_running = 0;
-    print_serial("AC97: Streaming playback stopped\n");
+    print_serial("AC97: Playback stopped\n");
     
     // Clear ring buffer unconditionally so we don't play stale audio later
-    memset(ac97_po_ring, 0, AC97_PO_RING_SIZE);
+    if (ac97_po_ring) {
+        memset(ac97_po_ring, 0, AC97_PO_RING_SIZE);
+    }
     ac97_po_write_pos = 0;
     
     // Also stop large PCM
-    extern uint32_t ac97_large_pcm_remaining;
     ac97_large_pcm_remaining = 0;
+    ac97_large_pcm_total = 0;
     ac97_samples_played = 0;
 }

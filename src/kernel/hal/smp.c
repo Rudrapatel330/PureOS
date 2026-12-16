@@ -9,11 +9,13 @@
 #include "isr.h"
 #include "paging.h"
 #include "idt.h"
+#include "tlb.h"
 
 extern uint8_t trampoline_start[];
 extern uint8_t trampoline_end[];
 
 #define TRAMPOLINE_ADDR 0x8000
+#define IPI_HALT_VECTOR 254
 #define OFFSET_PML4 8
 #define OFFSET_STACK 16
 #define OFFSET_ENTRY 24
@@ -27,6 +29,44 @@ extern void timer_wait(uint32_t ticks);
 
 cpu_core_t cpu_cores[MAX_CPUS];
 volatile int active_cpus = 1;
+volatile uint32_t cpu_online_mask = 1; // Bit 0 = BSP online
+int smp_enabled = 1;
+
+// TLB Shootdown telemetry and cross-core synchronization packet
+volatile uint64_t tlb_remote_ipi_sent = 0;
+volatile uint64_t tlb_remote_ipi_received = 0;
+volatile tlb_shootdown_packet_t g_tlb_shootdown_packet = {0};
+static volatile uint32_t tlb_shootdown_locked = 0;
+
+uint64_t tlb_shootdown_isr_handler(registers_t *regs) {
+  (void)regs;
+  int my_id = get_core_id();
+  tlb_remote_ipi_received++;
+
+  uint64_t cur_cr3;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
+
+  // Check if this shootdown applies to the active address space or kernel global
+  if (g_tlb_shootdown_packet.target_cr3 == 0 || g_tlb_shootdown_packet.target_cr3 == cur_cr3) {
+    if (g_tlb_shootdown_packet.end_va == TLB_SHOOTDOWN_FULL_FLUSH ||
+        (g_tlb_shootdown_packet.end_va - g_tlb_shootdown_packet.start_va) > (32 * 4096)) {
+      flush_tlb_local();
+    } else {
+      uint64_t start = g_tlb_shootdown_packet.start_va & ~0xFFFULL;
+      uint64_t end = (g_tlb_shootdown_packet.end_va + 0xFFFULL) & ~0xFFFULL;
+      for (uint64_t p = start; p < end; p += 4096) {
+        invlpg(p);
+        tlb_invlpg_count++;
+      }
+    }
+  }
+
+  __asm__ volatile("mfence" ::: "memory");
+  __sync_fetch_and_or(&g_tlb_shootdown_packet.ack_mask, (1 << my_id));
+
+  lapic_eoi();
+  return (uint64_t)regs;
+}
 
 // removed get_core_id and apic_id_map
 
@@ -40,11 +80,41 @@ static uint64_t lapic_timer_scheduling_handler(registers_t *regs) {
     current->cpu_ticks++;
   }
 
+  // DEBUG: report where a Linux process is when its core timer fires
+  if (current && current->is_linux_process && (current->cpu_ticks < 40)) {
+    char b[32];
+    print_serial("[LXT] core=");
+    k_itoa(core, b);
+    print_serial(b);
+    print_serial(" task=");
+    print_serial(current->name);
+    print_serial(" pid=");
+    k_itoa(current->id, b);
+    print_serial(b);
+    print_serial(" st=");
+    k_itoa((int)current->state, b);
+    print_serial(b);
+    print_serial(" slice=");
+    k_itoa((int)current->slice_remaining, b);
+    print_serial(b);
+    print_serial(" cs=0x");
+    k_itoa_hex((uint32_t)regs->cs, b);
+    print_serial(b);
+    print_serial(" ss=0x");
+    k_itoa_hex((uint32_t)regs->ss, b);
+    print_serial(b);
+    print_serial(" rip=0x");
+    k_itoa_hex((uint32_t)regs->rip, b);
+    print_serial(b);
+    print_serial("\n");
+  }
+
   uint64_t new_rsp;
   uint8_t t = ++ap_tick_throttle[core];
-  // Only call task_switch every 4th fire (~8ms at our ~2ms LAPIC rate)
-  if ((t & 3) == 0) {
+  // Switch every 2nd fire (~8ms) to match BSP PIT cadence
+  if ((t & 1) == 0) {
     new_rsp = task_switch((uint64_t)regs);
+    if (new_rsp == 0) new_rsp = (uint64_t)regs;
   } else {
     new_rsp = (uint64_t)regs;
   }
@@ -54,12 +124,14 @@ static uint64_t lapic_timer_scheduling_handler(registers_t *regs) {
 }
 
 // For AP LAPIC timer: calibrate PIT-based to match ~250Hz (4ms period)
-// Divided initcnt yields ~4ms fire rate; throttle 4 → ~16ms per task switch
+// Throttle 2 → ~8ms per task switch, matching BSP cadence
 static uint32_t lapic_timer_initcnt_val = 0;
 
 // Software yield handler (int 49). Does not increment ticks, does not EOI.
 static uint64_t software_yield_handler(registers_t *regs) {
-  return task_switch((uint64_t)regs);
+  extern uint64_t task_yield(uint64_t current_rsp);
+  uint64_t new_rsp = task_yield((uint64_t)regs);
+  return (new_rsp != 0) ? new_rsp : (uint64_t)regs;
 }
 
 extern void irq16(void);
@@ -75,7 +147,7 @@ static void ap_init_percpu(int cpu_num) {
   gdt_init_cpu(cpu_num);
   idt_load((uint64_t)&idtp);
 
-  lapic_write(LAPIC_TPR, 0);
+  lapic_write(LAPIC_TPR, 0x10);
   lapic_write(LAPIC_SIVR, 0x100 | 0xFF);
 }
 
@@ -85,15 +157,27 @@ static void ap_scheduler_idle(void) {
   }
 }
 
+static void ap_init_fpu_sse(void) {
+  uint64_t cr0, cr4;
+  __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+  cr0 &= ~(1ULL << 2); // Clear EM
+  cr0 |= (1ULL << 1);  // Set MP
+  __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+
+  __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+  cr4 |= (1ULL << 9) | (1ULL << 10); // Set OSFXSR | OSXMMEXCPT
+  __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+}
+
 void ap_kernel_entry_common(int cpu_num) {
   char buf[2] = {'0' + (cpu_num % 10), 0};
   print_serial("AP: CPU ");
   print_serial(buf);
   print_serial(" is online in Long Mode.\n");
 
-  __asm__ volatile("lock incl %0" : "+m"(booted_cpus));
-
   ap_init_percpu(cpu_num);
+  ap_init_fpu_sse();
+  paging_init_pat_cpu();
 
   cpu_state[cpu_num].core_id = cpu_num;
   uint64_t ap_cr3;
@@ -105,6 +189,19 @@ void ap_kernel_entry_common(int cpu_num) {
 
   wrmsr(0xC0000101, (uint64_t)&cpu_state[cpu_num]);
   wrmsr(0xC0000102, (uint64_t)&cpu_state[cpu_num]);
+
+  extern void cpu_power_init_core(void);
+  cpu_power_init_core();
+
+  // Initialize syscall MSRs before publishing CPU online
+  extern void arch_syscall_init(void);
+  arch_syscall_init();
+
+  __asm__ volatile("mfence" ::: "memory");
+  if (cpu_num >= 0 && cpu_num < 32) {
+    __sync_fetch_and_or(&cpu_online_mask, (1U << cpu_num));
+  }
+  __asm__ volatile("lock incl %0" : "+m"(booted_cpus));
 
   print_serial("AP: CPU ");
   print_serial(buf);
@@ -160,7 +257,8 @@ static void calibrate_lapic_timer(void) {
   uint8_t hi = inb(0x40);
   uint16_t last_count = (hi << 8) | lo;
   
-  while (elapsed_pit < target_ticks) {
+  uint32_t pit_timeout = 20000000;
+  while (elapsed_pit < target_ticks && --pit_timeout > 0) {
       outb(0x43, 0x00);
       lo = inb(0x40);
       hi = inb(0x40);
@@ -217,6 +315,17 @@ void smp_init(void) {
   wrmsr(0xC0000101, (uint64_t)&cpu_state[0]);
   wrmsr(0xC0000102, (uint64_t)&cpu_state[0]);
 
+  // Register Software Yield handler (needed for int $49 in both single-core and multi-core)
+  register_interrupt_handler(49, software_yield_handler);
+
+  // Register Cross-Core TLB Shootdown IPI handler (Vector 253 = 0xFD)
+  register_interrupt_handler(IPI_TLB_SHOOTDOWN_VECTOR, tlb_shootdown_isr_handler);
+
+  if (!smp_enabled) {
+    print_serial("SMP: Multi-processor disabled via smp_enabled=0.\n");
+    return;
+  }
+
   if (num_cpus <= 1) {
     print_serial("SMP: Only 1 CPU detected. Skipping AP initialization.\n");
     return;
@@ -226,15 +335,14 @@ void smp_init(void) {
 
   // Register LAPIC timer handler for SMP scheduling
   register_interrupt_handler(48, lapic_timer_scheduling_handler);
-  
-  // Register Software Yield handler
-  register_interrupt_handler(49, software_yield_handler);
 
   for (int i = 0; i < num_cpus; i++) {
     cpu_cores[i].apic_id = cpus[i].apic_id;
     cpu_cores[i].cpu_number = i;
     cpu_cores[i].current_task = 0;
-    cpu_cores[i].tss = 0;
+    if (i > 0) {
+      cpu_cores[i].tss = 0;
+    }
     cpu_cores[i].lapic_timer_freq = 0;
   }
 
@@ -260,6 +368,10 @@ void smp_init(void) {
     print_serial(")\n");
 
     void *ap_stack = kmalloc(16384);
+    if (!ap_stack) {
+      print_serial("SMP: OOM allocating AP stack!\n");
+      continue;
+    }
     uint64_t stack_top = (uintptr_t)ap_stack + 16384;
 
     *(uint32_t *)(uintptr_t)(TRAMPOLINE_ADDR + OFFSET_PML4) =
@@ -284,6 +396,10 @@ void smp_init(void) {
       __asm__ volatile("pause");
       timeout--;
     }
+    if (booted_cpus < expected_booted) {
+      print_serial("SMP: AP boot timeout, skipping offline CPU.\n");
+      kfree(ap_stack);
+    }
   }
 
   print_serial("SMP: AP initialization sequence complete.\n");
@@ -295,7 +411,123 @@ void smp_start_aps(void) {
 
   print_serial("SMP: Releasing APs into scheduler...\n");
   __asm__ volatile("mfence");
+  active_cpus = booted_cpus;
   scheduler_ready = 1;
 }
 
 int smp_get_cpu_count(void) { return booted_cpus; }
+
+void smp_tlb_shootdown(uint64_t target_cr3, uint64_t va, uint64_t len) {
+  // 1. Always invalidate the local CPU's TLB first
+  if (len == TLB_SHOOTDOWN_FULL_FLUSH || len > (32 * 4096)) {
+    flush_tlb_local();
+  } else {
+    flush_tlb_range(va, len);
+  }
+
+  // 2. Uniprocessor bypass: zero remote overhead if only 1 CPU active or SMP disabled
+  if (!smp_enabled || active_cpus <= 1 || num_cpus <= 1) {
+    return;
+  }
+
+  // 3. Calculate target CPU mask
+  int my_id = get_core_id();
+  uint32_t target_mask = 0;
+
+  for (int i = 0; i < num_cpus && i < MAX_CPUS; i++) {
+    if (i == my_id) continue;
+    if (!(cpu_online_mask & (1U << i))) continue;
+
+    if (target_cr3 == 0) {
+      // Kernel global address space is shared by all online APs
+      target_mask |= (1 << i);
+    } else {
+      task_t *t = cpu_cores[i].current_task;
+      if (t && t->pagedir) {
+        uint64_t task_cr3 = virt_to_phys((uint64_t)t->pagedir);
+        if (task_cr3 == target_cr3) {
+          target_mask |= (1 << i);
+        }
+      }
+    }
+  }
+
+  if (target_mask == 0) {
+    return; // No other core is running this address space
+  }
+
+  // 4. Acquire shootdown lock; only pulse IF if caller entered with interrupts enabled
+  uint64_t caller_rflags;
+  __asm__ volatile("pushfq\n" "pop %0" : "=r"(caller_rflags) :: "memory");
+  int caller_if = (caller_rflags & (1ULL << 9)) ? 1 : 0;
+
+  while (1) {
+    if (__sync_bool_compare_and_swap(&tlb_shootdown_locked, 0, 1)) {
+      break;
+    }
+    if (caller_if) {
+      __asm__ volatile("sti; pause; cli");
+    } else {
+      __asm__ volatile("pause");
+    }
+  }
+
+  // 5. Populate packet
+  g_tlb_shootdown_packet.target_cr3 = target_cr3;
+  g_tlb_shootdown_packet.start_va = va;
+  g_tlb_shootdown_packet.end_va = (len == TLB_SHOOTDOWN_FULL_FLUSH) ? TLB_SHOOTDOWN_FULL_FLUSH : (va + len);
+  g_tlb_shootdown_packet.target_mask = target_mask;
+  g_tlb_shootdown_packet.ack_mask = 0;
+  g_tlb_shootdown_packet.initiator_cpu = my_id;
+  __asm__ volatile("mfence" ::: "memory");
+
+  // 6. Send high-priority IPI to all target cores
+  tlb_remote_ipi_sent++;
+  lapic_send_ipi_mask(target_mask, ICR_FIXED | ICR_ASSERT | ICR_EDGE | IPI_TLB_SHOOTDOWN_VECTOR);
+
+  // 7. Await acknowledgments with bounded cycle timeout
+  uint64_t spins = 0;
+  while ((g_tlb_shootdown_packet.ack_mask & target_mask) != target_mask) {
+    __asm__ volatile("pause");
+    if (++spins > 5000000ULL) {
+      break; // Bounded timeout to prevent permanent system freeze
+    }
+  }
+
+  // 8. Release lock
+  __asm__ volatile("mfence" ::: "memory");
+  tlb_shootdown_locked = 0;
+}
+
+void smp_tlb_shootdown_all(uint64_t target_cr3) {
+  smp_tlb_shootdown(target_cr3, 0, TLB_SHOOTDOWN_FULL_FLUSH);
+}
+
+static uint64_t smp_halt_isr_handler(registers_t *regs) {
+  (void)regs;
+  int my_id = get_core_id();
+  lapic_eoi();
+  __sync_fetch_and_and(&cpu_online_mask, ~(1U << my_id));
+  __asm__ volatile("mfence" ::: "memory");
+  for (;;) {
+    __asm__ volatile("cli; hlt");
+  }
+  return 0;
+}
+
+void smp_halt_other_cpus(void) {
+  if (!smp_enabled || num_cpus <= 1 || !local_apic_phys_addr) return;
+  int my_id = get_core_id();
+  uint32_t others = cpu_online_mask & ~(1U << my_id);
+  if (!others) return;
+
+  register_interrupt_handler(IPI_HALT_VECTOR, smp_halt_isr_handler);
+  lapic_send_ipi_mask(others, ICR_FIXED | ICR_ASSERT | ICR_EDGE | IPI_HALT_VECTOR);
+
+  uint64_t spins = 0;
+  while ((cpu_online_mask & ~(1U << my_id)) != 0 && spins < 5000000ULL) {
+    __asm__ volatile("pause");
+    spins++;
+  }
+  print_serial("SMP: AP cores halted for shutdown\n");
+}

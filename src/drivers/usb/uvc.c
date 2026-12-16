@@ -14,10 +14,10 @@ static volatile int uvc_frame_ready = 0;
 int uvc_is_streaming = 0;
 
 static void uvc_payload_cb(uint8_t *payload, int size) {
-    if (size < 2) return;
+    if (!payload || size < 2 || !uvc_back_buffer || !uvc_front_buffer) return;
     
     uint8_t hlen = payload[0];
-    if (size <= hlen) return; // Empty or invalid payload
+    if (hlen < 2 || size <= hlen) return; // Empty or invalid payload header
     
     uint8_t bitfield = payload[1];
     int data_len = size - hlen;
@@ -40,6 +40,7 @@ static void uvc_payload_cb(uint8_t *payload, int size) {
 }
 
 void uvc_init_device(usb_device_t *dev) {
+  if (!dev || !dev->hcd || !dev->hcd->control_transfer) return;
   if (uvc_dev) return; // Only support one camera for now
 
   uint8_t ep_addr = (uint32_t)(uintptr_t)dev->driver_data >> 16;
@@ -50,6 +51,7 @@ void uvc_init_device(usb_device_t *dev) {
   if (!uvc_front_buffer) {
       uvc_front_buffer = (uint8_t *)kmalloc(160 * 120 * 2);
       uvc_back_buffer = (uint8_t *)kmalloc(160 * 120 * 2);
+      if (!uvc_front_buffer || !uvc_back_buffer) return;
   }
   
   // 1. Negotiation (Probe)

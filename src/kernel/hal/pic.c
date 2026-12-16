@@ -1,5 +1,6 @@
 #include "../../drivers/ports.h"
 #include "isr.h"
+#include "../bootlog.h"
 
 // Initialize the PIC (Programmable Interrupt Controller)
 void pic_init() {
@@ -27,4 +28,6 @@ void pic_init() {
 
   // Slave: Unmask IRQ12 (mouse) - enable mouse interrupts, and IRQ10 (NE2000)
   outb(0xA1, 0xEB); // Enable IRQ12 (bit 4) and IRQ10 (bit 2)
+
+  bootlogf("PIC: remapped IMR master=0x%x slave=0x%x", inb(0x21), inb(0xA1));
 }

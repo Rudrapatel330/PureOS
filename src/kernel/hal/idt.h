@@ -24,6 +24,7 @@ struct idt_ptr {
 // Initialization function
 void idt_init();
 void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags);
+void idt_set_gate_ist(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags, uint8_t ist);
 
 // Assembly function to load IDT
 // Defined in idt_load.asm

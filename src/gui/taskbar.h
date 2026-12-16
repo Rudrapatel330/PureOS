@@ -39,5 +39,6 @@ void menubar_draw(uint32_t *buffer, rect_t clip);
 int taskbar_handle_mouse(int mx, int my, int buttons);
 void taskbar_tick_animations(float dt);
 int taskbar_is_animating(void);
+void taskbar_invalidate(void);
 
 #endif

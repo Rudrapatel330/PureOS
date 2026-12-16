@@ -5,12 +5,16 @@
 #define LWIP_SOCKET 1
 #define LWIP_NETCONN 1
 #define LWIP_COMPAT_SOCKETS 1
-#define LWIP_POSIX_SOCKETS_IO_NAMES 1
+#define LWIP_POSIX_SOCKETS_IO_NAMES 0
+#define LWIP_SOCKET_OFFSET 512
 
 #define LWIP_IPV4 1
 #define LWIP_IPV6 0
 #define LWIP_SO_RCVTIMEO 1
 #define LWIP_SO_SNDTIMEO 1
+#define LWIP_SO_RCVBUF 1
+#define SO_REUSE 1
+#define SO_REUSE_RXTOALL 0
 
 #define LWIP_ARP 1
 #define LWIP_ICMP 1
@@ -21,6 +25,9 @@
 #define LWIP_WND_SCALE 1
 #define TCP_RCV_SCALE 2
 #define TCP_WND (8192 * 2)
+#define TCP_MSS 1460
+#define TCP_SND_BUF (16 * TCP_MSS)
+#define TCP_SND_QUEUELEN 64
 
 #define MEM_SIZE 131072
 #define MEMP_NUM_TCP_PCB 16

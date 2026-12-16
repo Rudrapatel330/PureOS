@@ -112,7 +112,32 @@ void vga_draw_rect_surface(int x, int y, int w, int h, uint32_t color,
 
 void vga_draw_rect_lfb(int x, int y, int w, int h, uint32_t color,
                        uint32_t *buffer) {
-  vga_draw_rect_surface(x, y, w, h, color, buffer, screen_width, screen_height);
+  extern void gfx_fill_rect(uint32_t *dest, uint32_t color, int width, int height, int dest_pitch);
+  int x0 = x < 0 ? 0 : x;
+  int y0 = y < 0 ? 0 : y;
+  int x1 = x + w > screen_width ? screen_width : x + w;
+  int y1 = y + h > screen_height ? screen_height : y + h;
+  if (x1 <= x0 || y1 <= y0) return;
+  gfx_fill_rect(&buffer[y0 * screen_width + x0], color, x1 - x0, y1 - y0, screen_width);
+}
+
+void vga_draw_rect_lfb_clip(int x, int y, int w, int h, uint32_t color,
+                            uint32_t *buffer, int clip_x, int clip_y, int clip_w, int clip_h) {
+  if (!buffer) return;
+  int x0 = x < clip_x ? clip_x : x;
+  int y0 = y < clip_y ? clip_y : y;
+  int x1 = (x + w) > (clip_x + clip_w) ? (clip_x + clip_w) : (x + w);
+  int y1 = (y + h) > (clip_y + clip_h) ? (clip_y + clip_h) : (y + h);
+  if (x0 >= x1 || y0 >= y1) return;
+
+  for (int py = y0; py < y1; py++) {
+    if (py < 0 || py >= screen_height) continue;
+    uint32_t *line = &buffer[py * screen_width];
+    for (int px = x0; px < x1; px++) {
+      if (px < 0 || px >= screen_width) continue;
+      line[px] = color;
+    }
+  }
 }
 
 void vga_draw_char(int x, int y, char c, uint32_t color) {
@@ -248,13 +273,22 @@ static int int_sqrt(int n) {
   return x;
 }
 
-void vga_draw_rect_blend_lfb_ex(int x, int y, int w, int h, uint32_t bg_color,
-                                int border_thickness, uint32_t border_color,
-                                uint32_t *buffer, int radius) {
+void vga_draw_rect_blend_lfb_clip(int x, int y, int w, int h, uint32_t bg_color,
+                                  int border_thickness, uint32_t border_color,
+                                  uint32_t *buffer, int radius,
+                                  int clip_x, int clip_y, int clip_w, int clip_h) {
   uint32_t bg_a = (bg_color >> 24) & 0xFF;
   uint32_t bd_a = (border_color >> 24) & 0xFF;
 
   if (bg_a == 0 && bd_a == 0)
+    return;
+
+  int x0 = x < clip_x ? clip_x : x;
+  int y0 = y < clip_y ? clip_y : y;
+  int x1 = (x + w) > (clip_x + clip_w) ? (clip_x + clip_w) : (x + w);
+  int y1 = (y + h) > (clip_y + clip_h) ? (clip_y + clip_h) : (y + h);
+
+  if (x0 >= x1 || y0 >= y1)
     return;
 
   uint32_t bg_rb = bg_color & 0xFF00FF;
@@ -263,15 +297,15 @@ void vga_draw_rect_blend_lfb_ex(int x, int y, int w, int h, uint32_t bg_color,
   uint32_t bd_rb = border_color & 0xFF00FF;
   uint32_t bd_g = border_color & 0x00FF00;
 
-  for (int cy = 0; cy < h; cy++) {
-    int py = y + cy;
+  for (int py = y0; py < y1; py++) {
     if (py < 0 || py >= screen_height)
       continue;
     uint32_t *line = &buffer[py * screen_width];
-    for (int cx = 0; cx < w; cx++) {
-      int px = x + cx;
+    int cy = py - y;
+    for (int px = x0; px < x1; px++) {
       if (px < 0 || px >= screen_width)
         continue;
+      int cx = px - x;
 
       int cur_a = 0;
       uint32_t target_rb = 0, target_g = 0;
@@ -354,6 +388,13 @@ void vga_draw_rect_blend_lfb_ex(int x, int y, int w, int h, uint32_t bg_color,
       }
     }
   }
+}
+
+void vga_draw_rect_blend_lfb_ex(int x, int y, int w, int h, uint32_t bg_color,
+                                int border_thickness, uint32_t border_color,
+                                uint32_t *buffer, int radius) {
+  vga_draw_rect_blend_lfb_clip(x, y, w, h, bg_color, border_thickness, border_color,
+                               buffer, radius, 0, 0, screen_width, screen_height);
 }
 
 void vga_draw_rect_blend_lfb(int x, int y, int w, int h, uint32_t color,

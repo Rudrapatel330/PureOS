@@ -4,7 +4,8 @@
 static const char* commands[] = {
     "help", "info", "clear", "ls", "cat", "del",
     "ren", "copy", "write", "mkdir", "cd", "pwd",
-    "reboot", "user", "pagefault", "calc", "rect", 0
+    "reboot", "user", "pagefault", "calc", "rect",
+    "purepoint", "ppt", 0
 };
 
 static int prefix_match(const char* str, const char* prefix, int prefix_len) {
