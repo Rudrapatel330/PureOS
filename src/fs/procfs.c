@@ -1,4 +1,5 @@
 #include "vfs.h"
+#include "../drivers/ports.h"
 #include "../kernel/heap.h"
 #include "../kernel/string.h"
 #include "../kernel/task.h"
@@ -85,6 +86,21 @@ static int procfs_read(vfs_inode_t *inode, file_handle_t *file, uint32_t offset,
       size = len - offset;
     memcpy(buffer, info + offset, size);
     return size;
+  } else if (inode->impl == 5) { // kmsg (kernel ring buffer)
+    uint32_t cap = 131072U;
+    char *snap = (char *)kmalloc(cap);
+    if (!snap)
+      return 0;
+    uint32_t len = klog_copy(snap, cap);
+    if (offset >= len) {
+      kfree(snap);
+      return 0;
+    }
+    if (offset + size > len)
+      size = len - offset;
+    memcpy(buffer, snap + offset, size);
+    kfree(snap);
+    return size;
   }
   return 0;
 }
@@ -96,7 +112,7 @@ static vfs_dentry_t *create_proc_node(const char *name, int impl) {
   inode->impl = impl;
   inode->i_ops = &procfs_inode_ops;
   inode->f_ops = &procfs_file_ops;
-  inode->size = 4096; // virtual file, size is dynamic
+  inode->size = (impl == 5) ? 131072U : 4096U; // virtual file, size is dynamic
 
   vfs_dentry_t *dentry = kmalloc(sizeof(vfs_dentry_t));
   memset(dentry, 0, sizeof(vfs_dentry_t));
@@ -105,7 +121,7 @@ static vfs_dentry_t *create_proc_node(const char *name, int impl) {
   return dentry;
 }
 
-#define PROCFS_ENTRY_COUNT 4
+#define PROCFS_ENTRY_COUNT 5
 
 static vfs_dentry_t *procfs_readdir(vfs_inode_t *inode, uint32_t index) {
   if (inode->impl == 0) { // root
@@ -117,6 +133,8 @@ static vfs_dentry_t *procfs_readdir(vfs_inode_t *inode, uint32_t index) {
       return create_proc_node("uptime", 3);
     if (index == 3)
       return create_proc_node("version", 4);
+    if (index == 4)
+      return create_proc_node("kmsg", 5);
   }
   return 0;
 }
@@ -131,6 +149,8 @@ static vfs_dentry_t *procfs_finddir(vfs_inode_t *inode, const char *name) {
       return create_proc_node("uptime", 3);
     if (strcmp(name, "version") == 0)
       return create_proc_node("version", 4);
+    if (strcmp(name, "kmsg") == 0)
+      return create_proc_node("kmsg", 5);
   }
   return 0;
 }

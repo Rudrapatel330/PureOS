@@ -84,6 +84,7 @@ void cmd_help() {
   vga_puts(0, -1, "  ln -s [t] [l] - Create symlink\n", text_color);
   vga_puts(0, -1, "  stat [file]   - File metadata\n", text_color);
   vga_puts(0, -1, "  wc [file]     - Word/line/byte count\n", text_color);
+  vga_puts(0, -1, "  find [name]   - Search files recursively\n", text_color);
   vga_puts(0, -1, "=== Permissions ===\n", text_color);
   vga_puts(0, -1, "  chmod [mode] [file]\n", text_color);
   vga_puts(0, -1, "  chown [uid:gid] [file]\n", text_color);
@@ -104,6 +105,7 @@ void cmd_help() {
   vga_puts(0, -1, "  dbg frames    - Physical frame allocator & refcount telemetry\n", text_color);
   vga_puts(0, -1, "  dbg pagecache - Unified Inode Page Cache telemetry\n", text_color);
   vga_puts(0, -1, "  dbg signal    - Real Signal Delivery & Sigreturn Telemetry\n", text_color);
+  vga_puts(0, -1, "  dmesg [wifi|N|all|save|clear] - Kernel ring buffer log\n", text_color);
   vga_puts(0, -1, "=== Phone (USB MTP) ===\n", text_color);
   vga_puts(0, -1, "  phone status  - Check phone connection\n", text_color);
   vga_puts(0, -1, "  phone ls [id] - List phone files\n", text_color);
@@ -225,6 +227,133 @@ void shell_execute(void *win, char *input) {
     cmd_info();
   } else if (strcmp(cmd, "ipconfig") == 0) {
     cmd_ipconfig();
+  } else if (strcmp(cmd, "dmesg") == 0) {
+    char *arg = strtok(NULL, " ");
+    if (arg && strcmp(arg, "clear") == 0) {
+      klog_clear();
+      vga_puts(0, -1, "Kernel log cleared.\n", text_color);
+      return;
+    }
+    if (arg && strcmp(arg, "save") == 0) {
+      char *path_arg = strtok(NULL, " ");
+      char full[128];
+      if (path_arg && path_arg[0]) {
+        resolve_path(path_arg, full);
+      } else {
+        extern int fat_mkdir(const char *path);
+        fat_mkdir("/Desktop");
+        strcpy(full, "/Desktop/KLOG.TXT");
+      }
+      uint32_t cap = 131072U;
+      char *snap = (char *)kmalloc(cap);
+      if (!snap) {
+        vga_puts(0, -1, "dmesg: OOM\n", 0xFF0000);
+        return;
+      }
+      uint32_t n = klog_copy(snap, cap);
+      int ok = fs_write(full, (uint8_t *)snap, n);
+      kfree(snap);
+      if (ok >= 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Saved %u bytes to %s\n", n, full);
+        vga_puts(0, -1, msg, text_color);
+      } else {
+        vga_puts(0, -1, "dmesg: failed to write file\n", 0xFF0000);
+      }
+      return;
+    }
+
+    int max_lines = 60;
+    const char *filter = 0;
+    if (arg && arg[0]) {
+      if (strcmp(arg, "all") == 0) {
+        max_lines = 190;
+      } else if (arg[0] >= '0' && arg[0] <= '9') {
+        max_lines = atoi(arg);
+        if (max_lines <= 0)
+          max_lines = 60;
+      } else {
+        filter = arg;
+        max_lines = 120;
+      }
+    }
+    uint32_t cap = 32768U;
+    char *out = (char *)kmalloc(cap);
+    if (!out) {
+      vga_puts(0, -1, "dmesg: OOM\n", 0xFF0000);
+      return;
+    }
+    uint32_t n = klog_copy_tail(out, cap, max_lines, filter);
+    if (n == 0U) {
+      vga_puts(0, -1, "(no matching kernel log lines)\n", text_color);
+    } else {
+      /* Print in chunks to keep terminal_print fast and complete */
+      uint32_t pos = 0;
+      while (pos < n) {
+        uint32_t chunk = n - pos;
+        if (chunk > 1024U)
+          chunk = 1024U;
+        char saved = out[pos + chunk];
+        out[pos + chunk] = '\0';
+        vga_puts(0, -1, out + pos, text_color);
+        out[pos + chunk] = saved;
+        pos += chunk;
+      }
+    }
+    kfree(out);
+  } else if (strcmp(cmd, "find") == 0) {
+    char *pat = strtok(NULL, " ");
+    char start_dir[128];
+    strcpy(start_dir, shell_cwd[0] ? shell_cwd : "/");
+    if (pat && pat[0] == '/') {
+      strcpy(start_dir, pat);
+      pat = strtok(NULL, " ");
+    }
+    /* Recursive BFS/DFS using kmalloc queue so stack stays tiny */
+    typedef struct { char path[128]; int depth; } find_node_t;
+    find_node_t *q = (find_node_t *)kmalloc(sizeof(find_node_t) * 64);
+    FileInfo *entries = (FileInfo *)kmalloc(sizeof(FileInfo) * 48);
+    if (!q || !entries) {
+      if (q) kfree(q);
+      if (entries) kfree(entries);
+      vga_puts(0, -1, "find: OOM\n", 0xFF0000);
+      return;
+    }
+    int qh = 0, qt = 0, matches = 0;
+    strcpy(q[qt].path, start_dir);
+    q[qt].depth = 0;
+    qt++;
+    while (qh < qt && matches < 100) {
+      char cur[128];
+      int depth = q[qh].depth;
+      strcpy(cur, q[qh].path);
+      qh++;
+      int cnt = fs_list_files(cur, entries, 48);
+      for (int i = 0; i < cnt; i++) {
+        if (strcmp(entries[i].name, ".") == 0 || strcmp(entries[i].name, "..") == 0)
+          continue;
+        char full[128];
+        if (strcmp(cur, "/") == 0)
+          snprintf(full, sizeof(full), "/%s", entries[i].name);
+        else
+          snprintf(full, sizeof(full), "%s/%s", cur, entries[i].name);
+        if (!pat || !pat[0] || strcasestr(entries[i].name, pat) != 0 || strcasestr(full, pat) != 0) {
+          vga_puts(0, -1, full, entries[i].is_dir ? 0x00FFFF : text_color);
+          vga_puts(0, -1, entries[i].is_dir ? "/\n" : "\n", text_color);
+          matches++;
+        }
+        if (entries[i].is_dir && depth < 4 && qt < 64 &&
+            strcmp(full, "/proc") != 0 && strcmp(full, "/dev") != 0) {
+          strcpy(q[qt].path, full);
+          q[qt].depth = depth + 1;
+          qt++;
+        }
+      }
+    }
+    if (matches == 0)
+      vga_puts(0, -1, "(no files matched)\n", 0xAAAAAA);
+    kfree(entries);
+    kfree(q);
   } else if (strcmp(cmd, "clear") == 0) {
     if (win) {
       extern void terminal_clear();

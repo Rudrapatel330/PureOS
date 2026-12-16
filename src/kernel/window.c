@@ -4201,59 +4201,49 @@ void winmgr_cycle_window(void) {
   }
 }
 
+static volatile int g_pending_clipboard_op = 0; /* 1=copy, 2=cut, 3=paste */
+
 void winmgr_handle_copy(void) {
-  extern void print_serial(const char *);
-  print_serial("KEYBOARD: Ctrl+C pressed.\n");
-  if (active_window) {
-    print_serial("WINMGR: Active window found.\n");
-    if (active_window->on_copy) {
-      print_serial("WINMGR: Dispatching to on_copy.\n");
-      if (crash_guard_begin(active_window, active_window->owner_pid, "on_copy")) {
-        crash_guard_end();
-      } else {
-        active_window->on_copy(active_window);
-        crash_guard_end();
-      }
-    } else {
-      print_serial("WINMGR: Active window has no on_copy handler.\n");
-    }
-  } else {
-    print_serial("WINMGR: No active window for copy.\n");
-  }
+  g_pending_clipboard_op = 1;
 }
 
 void winmgr_handle_cut(void) {
-  extern void print_serial(const char *);
-  print_serial("KEYBOARD: Ctrl+X pressed.\n");
-  if (active_window) {
-    if (active_window->on_cut) {
-      print_serial("WINMGR: Dispatching to on_cut.\n");
-      if (crash_guard_begin(active_window, active_window->owner_pid, "on_cut")) {
-        crash_guard_end();
-      } else {
-        active_window->on_cut(active_window);
-        crash_guard_end();
-      }
-    } else {
-      print_serial("WINMGR: Active window has no on_cut handler.\n");
-    }
-  }
+  g_pending_clipboard_op = 2;
 }
 
 void winmgr_handle_paste(void) {
-  extern void print_serial(const char *);
-  print_serial("KEYBOARD: Ctrl+V pressed.\n");
-  if (active_window) {
-    if (active_window->on_paste) {
-      print_serial("WINMGR: Dispatching to on_paste.\n");
-      if (crash_guard_begin(active_window, active_window->owner_pid, "on_paste")) {
-        crash_guard_end();
-      } else {
-        active_window->on_paste(active_window, clipboard_paste());
-        crash_guard_end();
-      }
+  g_pending_clipboard_op = 3;
+}
+
+void winmgr_process_pending_clipboard(void) {
+  int op = g_pending_clipboard_op;
+  if (op == 0)
+    return;
+  g_pending_clipboard_op = 0;
+
+  if (!active_window)
+    return;
+
+  if (op == 1 && active_window->on_copy) {
+    if (crash_guard_begin(active_window, active_window->owner_pid, "on_copy")) {
+      crash_guard_end();
     } else {
-      print_serial("WINMGR: Active window has no on_paste handler.\n");
+      active_window->on_copy(active_window);
+      crash_guard_end();
+    }
+  } else if (op == 2 && active_window->on_cut) {
+    if (crash_guard_begin(active_window, active_window->owner_pid, "on_cut")) {
+      crash_guard_end();
+    } else {
+      active_window->on_cut(active_window);
+      crash_guard_end();
+    }
+  } else if (op == 3 && active_window->on_paste) {
+    if (crash_guard_begin(active_window, active_window->owner_pid, "on_paste")) {
+      crash_guard_end();
+    } else {
+      active_window->on_paste(active_window, clipboard_paste());
+      crash_guard_end();
     }
   }
 }

@@ -709,7 +709,9 @@ int vfs_read(int fd, uint8_t *buffer, uint32_t size) {
 
   int bytes;
   extern file_operations_t memfd_file_ops;
-  if (S_ISREG(dentry->inode->mode) && dentry->inode->f_ops != &memfd_file_ops) {
+  extern file_operations_t procfs_file_ops;
+  if (S_ISREG(dentry->inode->mode) && dentry->inode->f_ops != &memfd_file_ops &&
+      dentry->inode->f_ops != &procfs_file_ops) {
     bytes = page_cache_read(dentry->inode, h, h->offset, size, buffer);
   } else {
     bytes = dentry->inode->f_ops->read(dentry->inode, h, h->offset, size, buffer);
@@ -740,7 +742,9 @@ int vfs_pread(int fd, uint8_t *buffer, uint32_t size, uint32_t offset) {
 
   int bytes;
   extern file_operations_t memfd_file_ops;
-  if (S_ISREG(dentry->inode->mode) && dentry->inode->f_ops != &memfd_file_ops) {
+  extern file_operations_t procfs_file_ops;
+  if (S_ISREG(dentry->inode->mode) && dentry->inode->f_ops != &memfd_file_ops &&
+      dentry->inode->f_ops != &procfs_file_ops) {
     bytes = page_cache_read(dentry->inode, h, offset, size, buffer);
   } else {
     bytes = dentry->inode->f_ops->read(dentry->inode, h, offset, size, buffer);
@@ -795,7 +799,9 @@ int vfs_write(int fd, const uint8_t *buffer, uint32_t size) {
 
   int bytes;
   extern file_operations_t memfd_file_ops;
-  if (S_ISREG(dentry->inode->mode) && dentry->inode->f_ops != &memfd_file_ops) {
+  extern file_operations_t procfs_file_ops;
+  if (S_ISREG(dentry->inode->mode) && dentry->inode->f_ops != &memfd_file_ops &&
+      dentry->inode->f_ops != &procfs_file_ops) {
     bytes = page_cache_write(dentry->inode, h, h->offset, size, buffer);
   } else {
     bytes = dentry->inode->f_ops->write(dentry->inode, h, h->offset, size, buffer);

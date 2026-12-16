@@ -12,9 +12,15 @@ void outsw(uint16_t port, const void* addr, uint32_t count);
 void outl(uint16_t port, uint32_t val);
 uint32_t inl(uint16_t port);
 
-// Serial
+// Serial & Kernel Log (klog / dmesg)
 void serial_init();
 void write_serial(char c);
 void print_serial(const char* str);
+void klog_printf(const char *fmt, ...);
+uint32_t klog_copy(char *out, uint32_t max_len);
+uint32_t klog_copy_tail(char *out, uint32_t max_len, int max_lines,
+                        const char *filter);
+void klog_clear(void);
+uint32_t klog_total_bytes(void);
 
 #endif

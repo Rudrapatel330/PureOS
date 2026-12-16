@@ -104,7 +104,294 @@ volatile uint16_t g_i2c_input_reg = 0;
 volatile uint8_t g_i2c_poll_ok = 0;
 volatile uint16_t g_i2c_poll_len = 0;
 static uint16_t g_i2c_cmd_reg = 0;
+static uint16_t g_i2c_data_reg = 0;
 static uint16_t g_i2c_max_len = 0;
+static int g_i2c_use_stop_start = 0;
+
+#define PTP_MAX_SLOTS 5
+typedef struct {
+  uint8_t valid;
+  uint8_t report_id;
+  uint8_t num_slots;
+  uint16_t tip_bit[PTP_MAX_SLOTS];
+  uint8_t tip_bits[PTP_MAX_SLOTS];
+  uint16_t id_bit[PTP_MAX_SLOTS];
+  uint8_t id_bits[PTP_MAX_SLOTS];
+  uint16_t x_bit[PTP_MAX_SLOTS];
+  uint8_t x_bits[PTP_MAX_SLOTS];
+  uint16_t y_bit[PTP_MAX_SLOTS];
+  uint8_t y_bits[PTP_MAX_SLOTS];
+  uint16_t count_bit;
+  uint8_t count_bits;
+  uint16_t btn_bit;
+  uint8_t btn_bits;
+  uint32_t max_x;
+  uint32_t max_y;
+  uint8_t input_mode_rid;
+  uint16_t input_mode_bit;
+  uint16_t input_mode_total_bits;
+} i2c_ptp_layout_t;
+
+static i2c_ptp_layout_t g_ptp_layout;
+
+static uint32_t hid_extract_bits(const uint8_t *rep, uint32_t rep_len,
+                                 uint16_t bit_off, uint8_t bit_len) {
+  if (!rep || bit_len == 0 || bit_len > 32)
+    return 0;
+  uint32_t end_byte = ((uint32_t)bit_off + (uint32_t)bit_len + 7U) >> 3;
+  if (end_byte > rep_len)
+    return 0;
+  uint32_t val = 0;
+  for (uint8_t i = 0; i < bit_len; i++) {
+    uint32_t b = (uint32_t)bit_off + i;
+    if (rep[b >> 3] & (1U << (b & 7U)))
+      val |= (1U << i);
+  }
+  return val;
+}
+
+static uint32_t hid_item_udata(const uint8_t *p, uint8_t sz) {
+  uint32_t v = 0;
+  for (uint8_t i = 0; i < sz; i++)
+    v |= ((uint32_t)p[i]) << (8U * i);
+  return v;
+}
+
+static void i2c_parse_ptp_rdesc(const uint8_t *rdesc, uint32_t rlen) {
+  memset(&g_ptp_layout, 0, sizeof(g_ptp_layout));
+  if (!rdesc || rlen < 8)
+    return;
+
+  uint32_t usage_page = 0;
+  int32_t logical_max = 0;
+  uint32_t rep_size = 0;
+  uint32_t rep_count = 0;
+  uint32_t cur_rid = 0;
+  uint32_t usages[32];
+  int usage_cnt = 0;
+  uint32_t umin = 0, umax = 0;
+  int has_range = 0;
+
+  /* Track bit offsets per (Report ID, Type: 0=Input, 1=Feature) */
+  uint8_t rids[16];
+  uint16_t in_bits[16];
+  uint16_t feat_bits[16];
+  int rid_cnt = 0;
+
+  /* Collection stack to know when we are inside a TouchPad (0x0D/0x05) or Finger (0x0D/0x22) */
+  uint32_t col_up[8];
+  uint32_t col_u[8];
+  int col_sp = 0;
+  int in_touchpad = 0;
+
+  typedef struct {
+    uint32_t usage_page;
+    uint32_t rep_size;
+    uint32_t rep_count;
+    uint32_t rep_id;
+    int32_t logical_max;
+  } hid_g_t;
+  hid_g_t gstack[4];
+  int gsp = 0;
+
+  uint32_t pos = 0;
+  while (pos < rlen) {
+    uint8_t b0 = rdesc[pos++];
+    if (b0 == 0xFE) {
+      if (pos + 2 > rlen) break;
+      uint8_t dsz = rdesc[pos];
+      pos += 2 + dsz;
+      continue;
+    }
+    uint8_t sz = b0 & 0x03U;
+    if (sz == 3U) sz = 4U;
+    uint8_t type = (b0 >> 2) & 0x03U;
+    uint8_t tag = (b0 >> 4) & 0x0FU;
+    if (pos + sz > rlen) break;
+    uint32_t val = hid_item_udata(rdesc + pos, sz);
+    pos += sz;
+
+    if (type == 1U) { /* Global */
+      switch (tag) {
+      case 0: usage_page = val; break;
+      case 2:
+        if (sz == 1) logical_max = (int8_t)val;
+        else if (sz == 2) logical_max = (int16_t)val;
+        else logical_max = (int32_t)val;
+        break;
+      case 7: rep_size = val; break;
+      case 8: cur_rid = val & 0xFFU; break;
+      case 9: rep_count = val; break;
+      case 10:
+        if (gsp < 4) {
+          gstack[gsp].usage_page = usage_page;
+          gstack[gsp].rep_size = rep_size;
+          gstack[gsp].rep_count = rep_count;
+          gstack[gsp].rep_id = cur_rid;
+          gstack[gsp].logical_max = logical_max;
+          gsp++;
+        }
+        break;
+      case 11:
+        if (gsp > 0) {
+          gsp--;
+          usage_page = gstack[gsp].usage_page;
+          rep_size = gstack[gsp].rep_size;
+          rep_count = gstack[gsp].rep_count;
+          cur_rid = gstack[gsp].rep_id;
+          logical_max = gstack[gsp].logical_max;
+        }
+        break;
+      default: break;
+      }
+    } else if (type == 2U) { /* Local */
+      if (tag == 0) {
+        if (usage_cnt < 32)
+          usages[usage_cnt++] = (sz <= 2) ? ((usage_page << 16) | (val & 0xFFFFU)) : val;
+      } else if (tag == 1) {
+        umin = val;
+        has_range = 1;
+      } else if (tag == 2) {
+        umax = val;
+        has_range = 1;
+      }
+    } else if (type == 0U) { /* Main */
+      if (tag == 10) { /* Collection */
+        uint32_t cu = (usage_cnt > 0) ? (usages[usage_cnt - 1] & 0xFFFFU) : 0U;
+        if (col_sp < 8) {
+          col_up[col_sp] = usage_page;
+          col_u[col_sp] = cu;
+          col_sp++;
+        }
+        if (usage_page == 0x0DU && cu == 0x05U)
+          in_touchpad = 1;
+      } else if (tag == 12) { /* End Collection */
+        if (col_sp > 0) {
+          col_sp--;
+          if (col_up[col_sp] == 0x0DU && col_u[col_sp] == 0x05U)
+            in_touchpad = 0;
+        }
+      } else if (tag == 8 || tag == 11) { /* Input (8) or Feature (11) */
+        int ridx = -1;
+        for (int k = 0; k < rid_cnt; k++) {
+          if (rids[k] == (uint8_t)cur_rid) { ridx = k; break; }
+        }
+        if (ridx < 0 && rid_cnt < 16) {
+          ridx = rid_cnt++;
+          rids[ridx] = (uint8_t)cur_rid;
+          in_bits[ridx] = 0;
+          feat_bits[ridx] = 0;
+        }
+        uint16_t *cur_bit_ptr = (tag == 8) ? &in_bits[ridx] : &feat_bits[ridx];
+        uint16_t start_bit = *cur_bit_ptr;
+        int is_const = (val & 0x01U) != 0U;
+        int in_finger = (col_sp > 0 && col_up[col_sp - 1] == 0x0DU && col_u[col_sp - 1] == 0x22U);
+
+        if (tag == 8 && in_touchpad && !is_const && ridx >= 0) {
+          for (uint32_t item = 0; item < rep_count; item++) {
+            uint16_t bit_pos = (uint16_t)(start_bit + item * rep_size);
+            uint32_t u = 0;
+            if (item < (uint32_t)usage_cnt)
+              u = usages[item];
+            else if (has_range && umin + item <= umax)
+              u = (usage_page << 16) | (umin + item);
+            else if (usage_cnt > 0)
+              u = usages[usage_cnt - 1];
+
+            uint32_t up = (u >> 16) & 0xFFFFU;
+            uint32_t uid = u & 0xFFFFU;
+
+            if (g_ptp_layout.report_id == 0U && cur_rid != 0U)
+              g_ptp_layout.report_id = (uint8_t)cur_rid;
+
+            if (cur_rid == g_ptp_layout.report_id) {
+              if (in_finger && up == 0x0DU && uid == 0x42U) { /* Tip Switch */
+                int s = -1;
+                for (int k = 0; k < PTP_MAX_SLOTS; k++) {
+                  if (g_ptp_layout.tip_bits[k] == 0U) { s = k; break; }
+                }
+                if (s >= 0) {
+                  g_ptp_layout.tip_bit[s] = bit_pos;
+                  g_ptp_layout.tip_bits[s] = (uint8_t)rep_size;
+                  if (s + 1 > (int)g_ptp_layout.num_slots)
+                    g_ptp_layout.num_slots = (uint8_t)(s + 1);
+                }
+              } else if (in_finger && up == 0x0DU && uid == 0x51U) { /* Contact ID */
+                int s = -1;
+                for (int k = 0; k < PTP_MAX_SLOTS; k++) {
+                  if (g_ptp_layout.id_bits[k] == 0U) { s = k; break; }
+                }
+                if (s >= 0) {
+                  g_ptp_layout.id_bit[s] = bit_pos;
+                  g_ptp_layout.id_bits[s] = (uint8_t)rep_size;
+                }
+              } else if (in_finger && up == 0x01U && uid == 0x30U) { /* X */
+                int s = -1;
+                for (int k = 0; k < PTP_MAX_SLOTS; k++) {
+                  if (g_ptp_layout.x_bits[k] == 0U) { s = k; break; }
+                }
+                if (s >= 0) {
+                  g_ptp_layout.x_bit[s] = bit_pos;
+                  g_ptp_layout.x_bits[s] = (uint8_t)rep_size;
+                  if (logical_max > 0 && (uint32_t)logical_max > g_ptp_layout.max_x)
+                    g_ptp_layout.max_x = (uint32_t)logical_max;
+                }
+              } else if (in_finger && up == 0x01U && uid == 0x31U) { /* Y */
+                int s = -1;
+                for (int k = 0; k < PTP_MAX_SLOTS; k++) {
+                  if (g_ptp_layout.y_bits[k] == 0U) { s = k; break; }
+                }
+                if (s >= 0) {
+                  g_ptp_layout.y_bit[s] = bit_pos;
+                  g_ptp_layout.y_bits[s] = (uint8_t)rep_size;
+                  if (logical_max > 0 && (uint32_t)logical_max > g_ptp_layout.max_y)
+                    g_ptp_layout.max_y = (uint32_t)logical_max;
+                }
+              } else if (up == 0x0DU && uid == 0x54U && g_ptp_layout.count_bits == 0U) {
+                g_ptp_layout.count_bit = bit_pos;
+                g_ptp_layout.count_bits = (uint8_t)rep_size;
+              } else if (up == 0x09U && uid == 0x01U && g_ptp_layout.btn_bits == 0U) {
+                g_ptp_layout.btn_bit = bit_pos;
+                g_ptp_layout.btn_bits = (uint8_t)rep_size;
+              }
+            }
+          }
+        } else if (tag == 11 && !is_const && ridx >= 0) { /* Feature Input Mode (0x52) */
+          for (uint32_t item = 0; item < rep_count; item++) {
+            uint32_t u = (item < (uint32_t)usage_cnt) ? usages[item]
+                       : (usage_cnt > 0 ? usages[usage_cnt - 1] : 0U);
+            if (((u >> 16) & 0xFFFFU) == 0x0DU && (u & 0xFFFFU) == 0x52U &&
+                g_ptp_layout.input_mode_rid == 0U && cur_rid != 0U) {
+              g_ptp_layout.input_mode_rid = (uint8_t)cur_rid;
+              g_ptp_layout.input_mode_bit = (uint16_t)(start_bit + item * rep_size);
+            }
+          }
+          if (cur_rid == g_ptp_layout.input_mode_rid && g_ptp_layout.input_mode_rid != 0U) {
+            g_ptp_layout.input_mode_total_bits = (uint16_t)(start_bit + rep_count * rep_size);
+          }
+        }
+
+        if (ridx >= 0)
+          *cur_bit_ptr = (uint16_t)(start_bit + rep_count * rep_size);
+      }
+      usage_cnt = 0;
+      has_range = 0;
+      umin = 0;
+      umax = 0;
+    }
+  }
+
+  if (g_ptp_layout.num_slots > 0 && g_ptp_layout.tip_bits[0] > 0 &&
+      g_ptp_layout.x_bits[0] > 0 && g_ptp_layout.y_bits[0] > 0) {
+    g_ptp_layout.valid = 1;
+    if (g_ptp_layout.max_x == 0U) g_ptp_layout.max_x = 3000U;
+    if (g_ptp_layout.max_y == 0U) g_ptp_layout.max_y = 2000U;
+    klog_printf("I2C-HID: PTP rdesc parsed rid=0x%x slots=%u max=(%u,%u) feat_mode_rid=0x%x\n",
+                g_ptp_layout.report_id, g_ptp_layout.num_slots,
+                g_ptp_layout.max_x, g_ptp_layout.max_y,
+                g_ptp_layout.input_mode_rid);
+  }
+}
 
 static inline void dw_delay(void) {
   outb(0x80, 0);
@@ -427,7 +714,6 @@ static const uint8_t s_priority_touchpad_addrs[] = {
 };
 
 // Candidate HID descriptor register offsets
-static int g_i2c_use_stop_start = 0;
 
 static int dw_probe_hid_descriptor(uint64_t base, uint8_t addr, uint16_t preferred_reg,
                                    i2c_hid_desc_t *desc_out, int *use_stop_start) {
@@ -486,6 +772,7 @@ static void dw_activate_touchpad(uint64_t base, uint8_t addr, const i2c_hid_desc
   g_i2c_touchpad_pid = desc->wProductID;
   g_i2c_input_reg = desc->wInputRegister;
   g_i2c_cmd_reg = desc->wCommandRegister;
+  g_i2c_data_reg = desc->wDataRegister;
   g_i2c_max_len = desc->wMaxInputLength;
   g_i2c_status_code = ((uint32_t)addr << 16) | desc->wVendorID;
 
@@ -548,6 +835,52 @@ static void dw_activate_touchpad(uint64_t base, uint8_t addr, const i2c_hid_desc
   };
   dw_write_bytes(base, addr, proto, 4);
   for (int d = 0; d < 5000; d++) dw_delay();
+
+  // Read and parse HID Report Descriptor to discover multi-finger PTP layout
+  memset(&g_ptp_layout, 0, sizeof(g_ptp_layout));
+  if (desc->wReportDescLength > 0 && desc->wReportDescLength <= 1024 &&
+      desc->wReportDescRegister != 0) {
+    static uint8_t s_rdesc[1024];
+    memset(s_rdesc, 0, sizeof(s_rdesc));
+    uint8_t rcmd[2] = {
+      (uint8_t)(desc->wReportDescRegister & 0xFF),
+      (uint8_t)(desc->wReportDescRegister >> 8)
+    };
+    int r_ok = g_i2c_use_stop_start
+      ? dw_write_then_read_bytes(base, addr, rcmd, 2, s_rdesc, desc->wReportDescLength)
+      : dw_write_read_bytes(base, addr, rcmd, 2, s_rdesc, desc->wReportDescLength);
+    if (r_ok) {
+      i2c_parse_ptp_rdesc(s_rdesc, desc->wReportDescLength);
+    }
+  }
+
+  // If Precision Touchpad Input Mode Feature (Usage 0x52) was found alongside
+  // a valid multi-finger PTP Input layout, switch touchpad to PTP mode (0x03)
+  // so 2-finger reports are sent instead of Mouse Emulation.
+  if (g_ptp_layout.valid && g_ptp_layout.input_mode_rid != 0 &&
+      g_ptp_layout.input_mode_rid < 15 && g_i2c_data_reg != 0) {
+    uint32_t payload_bytes = ((uint32_t)g_ptp_layout.input_mode_total_bits + 7U) >> 3;
+    if (payload_bytes < 1U) payload_bytes = 1U;
+    if (payload_bytes <= 8U) {
+      uint8_t set_feat[20];
+      memset(set_feat, 0, sizeof(set_feat));
+      uint16_t total_rep_len = (uint16_t)(3U + payload_bytes);
+      set_feat[0] = (uint8_t)(g_i2c_cmd_reg & 0xFF);
+      set_feat[1] = (uint8_t)(g_i2c_cmd_reg >> 8);
+      set_feat[2] = (uint8_t)(0x30U | (g_ptp_layout.input_mode_rid & 0x0FU));
+      set_feat[3] = 0x03U; /* SET_REPORT */
+      set_feat[4] = (uint8_t)(g_i2c_data_reg & 0xFF);
+      set_feat[5] = (uint8_t)(g_i2c_data_reg >> 8);
+      set_feat[6] = (uint8_t)(total_rep_len & 0xFF);
+      set_feat[7] = (uint8_t)(total_rep_len >> 8);
+      set_feat[8] = g_ptp_layout.input_mode_rid;
+      uint32_t byte_off = 9U + ((uint32_t)g_ptp_layout.input_mode_bit >> 3);
+      if (byte_off < sizeof(set_feat))
+        set_feat[byte_off] = 0x03U; /* PTP Mode */
+      dw_write_bytes(base, addr, set_feat, (uint32_t)(9U + payload_bytes));
+      for (int d = 0; d < 10000; d++) dw_delay();
+    }
+  }
 }
 
 static void i2c_controller_setup_and_probe(uint64_t mmio_phys, uint32_t bdf,
@@ -820,8 +1153,9 @@ void i2c_hid_poll(void) {
     (uint8_t)(g_i2c_input_reg >> 8)
   };
 
-  uint8_t buf[32];
+  uint8_t buf[64];
   memset(buf, 0, sizeof(buf));
+  uint32_t read_len = (g_i2c_max_len > 2U && g_i2c_max_len <= 64U) ? (uint32_t)g_i2c_max_len : 64U;
 
   // Remember which read protocol works for this controller/touchpad so idle
   // polls (buf[0]==0 && buf[1]==0, meaning "no report pending") never waste
@@ -837,10 +1171,10 @@ void i2c_hid_poll(void) {
       s_prefer_in_cmd = !s_prefer_in_cmd;
     }
   }
-  int ok = i2c_hid_xfer_report(s_prefer_in_cmd, in_cmd, buf, sizeof(buf));
+  int ok = i2c_hid_xfer_report(s_prefer_in_cmd, in_cmd, buf, read_len);
   if (!ok && (s_prefer_in_cmd || g_i2c_input_reg != 0)) {
     int alt_mode = !s_prefer_in_cmd;
-    ok = i2c_hid_xfer_report(alt_mode, in_cmd, buf, sizeof(buf));
+    ok = i2c_hid_xfer_report(alt_mode, in_cmd, buf, read_len);
     if (ok) {
       s_prefer_in_cmd = alt_mode;
       s_idle_streak = 0;
@@ -861,9 +1195,9 @@ void i2c_hid_poll(void) {
       if (++s_idle_streak >= 250U) {
         s_idle_streak = 0;
         int alt_mode = !s_prefer_in_cmd;
-        uint8_t alt_buf[32];
+        uint8_t alt_buf[64];
         memset(alt_buf, 0, sizeof(alt_buf));
-        if (i2c_hid_xfer_report(alt_mode, in_cmd, alt_buf, sizeof(alt_buf))) {
+        if (i2c_hid_xfer_report(alt_mode, in_cmd, alt_buf, read_len)) {
           uint16_t alt_len = alt_buf[0] | ((uint16_t)alt_buf[1] << 8);
           if (alt_len > 2 && alt_len <= 64 && alt_len != 0xFFFF) {
             s_prefer_in_cmd = alt_mode;
@@ -900,7 +1234,20 @@ void i2c_hid_poll(void) {
   static int s_last_touch = 0;
   static int s_last_x = 0;
   static int s_last_y = 0;
+  static uint32_t s_last_cid = 0xFFFFFFFFU;
   static int s_last_btn = 0;
+  static uint64_t s_click_freeze_until = 0;
+  static int s_2f_active = 0;
+  static int s_2f_last_y = 0;
+  static int s_2f_accum_y = 0;
+  static uint64_t s_2f_cooldown_until = 0;
+  /* Support serial split-packet PTP reports (Contact Count > 1 across packets) */
+  static uint16_t s_split_x[PTP_MAX_SLOTS];
+  static uint16_t s_split_y[PTP_MAX_SLOTS];
+  static uint8_t s_split_tip[PTP_MAX_SLOTS];
+  static uint8_t s_split_seen = 0;
+  static uint8_t s_split_expected = 0;
+  static uint64_t s_split_ts = 0;
 
   // Check if standard mouse report (length 5, 6, or 7)
   if (len >= 5 && len <= 7) {
@@ -924,67 +1271,199 @@ void i2c_hid_poll(void) {
     return;
   }
 
-  // Windows Precision Touchpad (PTP) report parsing:
-  // buf[0], buf[1] = 16-bit packet length
-  // buf[2] = Report ID (typically 0x01 or 0x02)
-  // buf[3] = Status flags: bit 0: Tip switch (1 = finger contact), bit 2: Confidence / Button
-  // buf[4] = Contact ID
-  // buf[5], buf[6] = X (16-bit little endian)
-  // buf[7], buf[8] = Y (16-bit little endian)
-  uint8_t status_byte = buf[3];
-  int tip = status_byte & 0x01; // Tip Switch
+  /* Extract active finger contacts from Precision Touchpad report */
+  uint16_t cx[PTP_MAX_SLOTS];
+  uint16_t cy[PTP_MAX_SLOTS];
+  uint32_t cids[PTP_MAX_SLOTS];
+  int active_cnt = 0;
+  int btn = 0;
+  uint32_t max_x = g_ptp_layout.valid ? g_ptp_layout.max_x : 3000U;
+  uint32_t max_y = g_ptp_layout.valid ? g_ptp_layout.max_y : 2000U;
 
-  // Check physical clickpad button
-  int btn = (status_byte & 0x04) ? 1 : 0;
-  if (!btn && len >= 8) {
-    if (len >= 11 && (buf[10] & 0x01)) btn = 1;
-    else if (len >= 10 && (buf[9] & 0x01)) btn = 1;
+  if (g_ptp_layout.valid && len >= 4 && buf[2] == g_ptp_layout.report_id) {
+    const uint8_t *rep = buf + 3; /* Payload after 2-byte I2C length + 1-byte Report ID */
+    uint32_t rep_len = (len > 3) ? (uint32_t)(len - 3) : 0U;
+
+    if (g_ptp_layout.btn_bits > 0) {
+      btn = hid_extract_bits(rep, rep_len, g_ptp_layout.btn_bit, g_ptp_layout.btn_bits) ? 1 : 0;
+    }
+    uint32_t rpt_cnt = 0;
+    if (g_ptp_layout.count_bits > 0) {
+      rpt_cnt = hid_extract_bits(rep, rep_len, g_ptp_layout.count_bit, g_ptp_layout.count_bits);
+    }
+
+    for (uint8_t s = 0; s < g_ptp_layout.num_slots && s < PTP_MAX_SLOTS; s++) {
+      uint32_t tip = hid_extract_bits(rep, rep_len, g_ptp_layout.tip_bit[s], g_ptp_layout.tip_bits[s]);
+      uint32_t px = hid_extract_bits(rep, rep_len, g_ptp_layout.x_bit[s], g_ptp_layout.x_bits[s]);
+      uint32_t py = hid_extract_bits(rep, rep_len, g_ptp_layout.y_bit[s], g_ptp_layout.y_bits[s]);
+      uint32_t cid = (g_ptp_layout.id_bits[s] > 0)
+        ? hid_extract_bits(rep, rep_len, g_ptp_layout.id_bit[s], g_ptp_layout.id_bits[s])
+        : (uint32_t)s;
+      if (tip && !(px == 0 && py == 0)) {
+        cx[active_cnt] = (uint16_t)px;
+        cy[active_cnt] = (uint16_t)py;
+        cids[active_cnt] = cid;
+        active_cnt++;
+      }
+    }
+
+    /* Handle hybrid/serial PTP (1 contact per packet when Contact Count > 1) */
+    if (g_ptp_layout.num_slots == 1 || (rpt_cnt > 1 && active_cnt == 1)) {
+      uint32_t cid = (g_ptp_layout.id_bits[0] > 0)
+        ? hid_extract_bits(rep, rep_len, g_ptp_layout.id_bit[0], g_ptp_layout.id_bits[0])
+        : 0U;
+      if (rpt_cnt > 0) {
+        s_split_expected = (uint8_t)(rpt_cnt > PTP_MAX_SLOTS ? PTP_MAX_SLOTS : rpt_cnt);
+        s_split_seen = 0;
+        memset(s_split_tip, 0, sizeof(s_split_tip));
+        s_split_ts = now_ms;
+      }
+      if (s_split_expected > 1 && (now_ms - s_split_ts) < 24ULL && cid < PTP_MAX_SLOTS) {
+        if (active_cnt > 0) {
+          s_split_tip[cid] = 1;
+          s_split_x[cid] = cx[0];
+          s_split_y[cid] = cy[0];
+        } else {
+          s_split_tip[cid] = 0;
+        }
+        s_split_seen++;
+        if (s_split_seen < s_split_expected) {
+          if (btn != s_last_btn) {
+            s_last_btn = btn;
+            s_click_freeze_until = now_ms + 35ULL;
+            mouse_feed_event(0, 0, btn, 0);
+          }
+          return; /* Wait for remaining finger packets of this scan frame */
+        }
+        active_cnt = 0;
+        for (int k = 0; k < PTP_MAX_SLOTS; k++) {
+          if (s_split_tip[k]) {
+            cx[active_cnt] = s_split_x[k];
+            cy[active_cnt] = s_split_y[k];
+            cids[active_cnt] = (uint32_t)k;
+            active_cnt++;
+          }
+        }
+        s_split_expected = 0;
+      }
+    }
+  } else {
+    /* Fallback Windows PTP report parser (unparsed descriptor) */
+    uint8_t status_byte = buf[3];
+    int tip = status_byte & 0x01;
+    btn = (status_byte & 0x04) ? 1 : 0;
+    if (!btn && len >= 8) {
+      if (len >= 11 && (buf[10] & 0x01)) btn = 1;
+      else if (len >= 10 && (buf[9] & 0x01)) btn = 1;
+    }
+    if (tip && len >= 9) {
+      uint16_t px = buf[5] | ((uint16_t)buf[6] << 8);
+      uint16_t py = buf[7] | ((uint16_t)buf[8] << 8);
+      if (!(px == 0 && py == 0)) {
+        cx[0] = px;
+        cy[0] = py;
+        cids[0] = buf[4];
+        active_cnt = 1;
+      }
+    }
+    /* Check common 6-byte packed 2nd contact at buf[9..14] when len >= 18 */
+    if (len >= 18 && (buf[9] & 0x01) && active_cnt == 1) {
+      uint16_t px1 = buf[11] | ((uint16_t)buf[12] << 8);
+      uint16_t py1 = buf[13] | ((uint16_t)buf[14] << 8);
+      if (!(px1 == 0 && py1 == 0)) {
+        cx[1] = px1;
+        cy[1] = py1;
+        cids[1] = buf[10];
+        active_cnt = 2;
+      }
+    }
   }
 
-  // If button state changed, trigger click immediately
+  // If button state changed, trigger click immediately and freeze cursor briefly
   if (btn != s_last_btn) {
     s_last_btn = btn;
+    s_click_freeze_until = now_ms + 35ULL;
     mouse_feed_event(0, 0, btn, 0);
   }
 
-  uint16_t x = buf[5] | ((uint16_t)buf[6] << 8);
-  uint16_t y = buf[7] | ((uint16_t)buf[8] << 8);
-
-  if (tip) {
-    if (s_last_touch) {
-      int dx = (int)x - s_last_x;
-      int dy = (int)y - s_last_y;
-
-      // Filter out glitchy initial jumps
-      if (dx > -600 && dx < 600 && dy > -600 && dy < 600) {
-        // Smooth adaptive trackpad scaling:
-        // Slow precision movements: smooth, accurate 1:1 control
-        // Fast swipes: natural ballistic acceleration for crossing high-res laptop screens
-        int abs_dx = dx < 0 ? -dx : dx;
-        int abs_dy = dy < 0 ? -dy : dy;
-        int factor = 1;
-        if (abs_dx > 10 || abs_dy > 10) factor = 2;
-        if (abs_dx > 25 || abs_dy > 25) factor = 3;
-        int scaled_dx = (dx * factor) / 2;
-        int scaled_dy = (dy * factor) / 2;
-        if (dx != 0 && scaled_dx == 0) scaled_dx = (dx > 0) ? 1 : -1;
-        if (dy != 0 && scaled_dy == 0) scaled_dy = (dy > 0) ? 1 : -1;
-        if (scaled_dx != 0 || scaled_dy != 0) {
-          mouse_feed_event(scaled_dx, scaled_dy, btn, 0);
+  /* Two-finger gesture -> smooth vertical scroll */
+  if (active_cnt >= 2) {
+    int avg_y = ((int)cy[0] + (int)cy[1]) / 2;
+    s_last_touch = 0;
+    s_2f_cooldown_until = now_ms + 140ULL;
+    if (s_2f_active) {
+      int dy = avg_y - s_2f_last_y;
+      int max_jump = (int)(max_y / 3U);
+      if (max_jump < 200) max_jump = 200;
+      if (dy > -max_jump && dy < max_jump) {
+        int step = (int)(max_y / 36U);
+        if (step < 24) step = 24;
+        if (step > 90) step = 90;
+        s_2f_accum_y += dy;
+        while (s_2f_accum_y >= step) {
+          mouse_feed_event(0, 0, btn, -1); /* Scroll UP (natural down-drag) */
+          s_2f_accum_y -= step;
+        }
+        while (s_2f_accum_y <= -step) {
+          mouse_feed_event(0, 0, btn, 1); /* Scroll DOWN */
+          s_2f_accum_y += step;
         }
       }
-      s_last_x = (int)x;
-      s_last_y = (int)y;
     } else {
-      // First contact frame
+      s_2f_active = 1;
+      s_2f_accum_y = 0;
+    }
+    s_2f_last_y = avg_y;
+    return;
+  }
+
+  if (s_2f_active) {
+    s_2f_active = 0;
+    s_2f_accum_y = 0;
+    s_2f_cooldown_until = now_ms + 140ULL;
+  }
+
+  /* Single-finger cursor tracking */
+  if (active_cnt == 1) {
+    uint16_t x = cx[0];
+    uint16_t y = cy[0];
+    uint32_t cid = cids[0];
+    if (now_ms < s_2f_cooldown_until || now_ms < s_click_freeze_until ||
+        !s_last_touch || cid != s_last_cid) {
       s_last_x = (int)x;
       s_last_y = (int)y;
+      s_last_cid = cid;
       s_last_touch = 1;
+      return;
     }
+    int dx = (int)x - s_last_x;
+    int dy = (int)y - s_last_y;
+    int max_jump_x = (int)(max_x / 12U);
+    int max_jump_y = (int)(max_y / 12U);
+    if (max_jump_x < 120) max_jump_x = 120;
+    if (max_jump_x > 240) max_jump_x = 240;
+    if (max_jump_y < 120) max_jump_y = 120;
+    if (max_jump_y > 240) max_jump_y = 240;
+
+    // Filter out glitchy single-frame coordinate jumps
+    if (dx > -max_jump_x && dx < max_jump_x && dy > -max_jump_y && dy < max_jump_y) {
+      int abs_dx = dx < 0 ? -dx : dx;
+      int abs_dy = dy < 0 ? -dy : dy;
+      int factor = 1;
+      if (abs_dx > 10 || abs_dy > 10) factor = 2;
+      if (abs_dx > 25 || abs_dy > 25) factor = 3;
+      int scaled_dx = (dx * factor) / 2;
+      int scaled_dy = (dy * factor) / 2;
+      if (dx != 0 && scaled_dx == 0) scaled_dx = (dx > 0) ? 1 : -1;
+      if (dy != 0 && scaled_dy == 0) scaled_dy = (dy > 0) ? 1 : -1;
+      if (scaled_dx != 0 || scaled_dy != 0) {
+        mouse_feed_event(scaled_dx, scaled_dy, btn, 0);
+      }
+    }
+    s_last_x = (int)x;
+    s_last_y = (int)y;
   } else {
-    // Finger lifted
-    if (s_last_touch) {
-      s_last_touch = 0;
-    }
+    s_last_touch = 0;
+    s_last_cid = 0xFFFFFFFFU;
   }
 }

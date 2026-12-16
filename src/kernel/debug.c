@@ -1,5 +1,6 @@
 #include "debug.h"
 #include "../drivers/bga.h"
+#include "../drivers/ports.h"
 #include "../kernel/string.h"
 #include "../kernel/task.h"
 
@@ -102,6 +103,13 @@ void debug_panic_screen(const char *message, registers_t *regs) {
   debug_print_text(50, y, "The system has been halted to prevent damage.",
                    0xFFEEEEEE);
   debug_print_text(50, y + 15, "Please restart your computer.", 0xFFEEEEEE);
+
+  y += 35;
+  static char panic_klog[2048];
+  if (klog_copy_tail(panic_klog, sizeof(panic_klog), 12, 0) > 0U) {
+    debug_print_text(50, y, "RECENT KERNEL LOG (klog):", 0xFFFFFF00);
+    debug_print_text(50, y + 14, panic_klog, 0xFFCCCCCC);
+  }
 }
 
 void debug_dump_heap() {

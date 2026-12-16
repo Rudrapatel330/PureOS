@@ -12,6 +12,7 @@
 
 ## Where It Fails
 As soon as we send the 802.11 Authentication frame (`AUTH_TX` on `q=1`), the firmware triggers a fatal error and TX times out (`TXQ_ERR (-13)`):
+bro what should i ans 
 
 ```text
 FW ERR: ue=0x20000070 pc=0xc008194a d1=0x2 le=0x101f lpc=0x2f0 ld1=0x4cd37a ld2=0xdeadbeef

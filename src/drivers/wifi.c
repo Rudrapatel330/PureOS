@@ -6,9 +6,9 @@
 #include "../kernel/string.h"
 #include "../net/wpa2.h"
 #include "pci.h"
+#include "ports.h"
 #include "timer.h"
 
-extern void print_serial(const char *);
 extern void net_receive(const uint8_t *packet, uint16_t len);
 extern void net_on_wifi_connected(const uint8_t mac[6]);
 static int wifi_send_80211_assoc(const uint8_t *bssid, const char *ssid);
@@ -24,6 +24,10 @@ static volatile int g_pending_eapol_keys_ready = 0;
 static volatile int g_session_prot_started = 0;
 static uint64_t g_conn_start_ms = 0;
 static uint16_t g_tx_seq_num = 0;
+static volatile uint32_t g_wait_status = 0;
+static volatile uint32_t g_wait_rx_len = 0;
+static uint32_t g_logged_ue = 0;
+static uint32_t g_logged_le = 0;
 
 typedef struct {
   uint8_t cmd;
@@ -110,6 +114,7 @@ static int wifi_send_tx_frame_opt(uint8_t sta_id, const uint8_t *frame,
 #define IWL_CMD_STA_CONFIG 0x0AU
 #define IWL_CMD_AUX_STA 0x0BU
 #define IWL_CMD_STA_REMOVE 0x0CU
+#define IWL_CMD_RLC_CONFIG 0x08U
 #define IWL_CMD_SCD_QUEUE_CFG 0x17U
 #define IWL_CMD_SEC_KEY 0x18U
 #define IWL_CMD_TLC_MNG_CONFIG 0x0FU
@@ -803,6 +808,17 @@ static void wifi_capture_fw_err_tables(void) {
       g_wifi_info.lmac_err_data4 = iwl_read_sram32(g_lmac_err_addr + 36U);
     }
   }
+  if ((g_wifi_info.umac_err_id != 0U && g_wifi_info.umac_err_id != g_logged_ue) ||
+      (g_wifi_info.lmac_err_id != 0U && g_wifi_info.lmac_err_id != g_logged_le)) {
+    g_logged_ue = g_wifi_info.umac_err_id;
+    g_logged_le = g_wifi_info.lmac_err_id;
+    klog_printf("[WIFI] FW_ERR ue=0x%x upc=0x%x ud1=0x%x ud2=0x%x le=0x%x lpc=0x%x ld1=0x%x ld2=0x%x ld3=0x%x init=0x%x\n",
+                g_wifi_info.umac_err_id, g_wifi_info.umac_err_pc,
+                g_wifi_info.umac_err_data1, g_wifi_info.dbg_umac_d2,
+                g_wifi_info.lmac_err_id, g_wifi_info.lmac_err_pc,
+                g_wifi_info.lmac_err_data1, g_wifi_info.lmac_err_data2,
+                g_wifi_info.lmac_err_data3, g_wifi_info.lmac_err_data4);
+  }
 }
 
 static void wifi_set_stage(const char *stage) {
@@ -1069,6 +1085,7 @@ static void wifi_parse_rx_mpdu(const uint8_t *payload, uint32_t payload_len) {
   if (ftype == 0x00B0U && mpdu_len >= 30U && g_wifi_info.conn_state == 1 &&
       memcmp(frame + 16, g_wifi_info.conn_bssid, 6) == 0) {
     uint16_t status = (uint16_t)frame[28] | ((uint16_t)frame[29] << 8);
+    klog_printf("[WIFI] AUTH_RX status=%u\n", status);
     if (status == 0U) {
       g_wifi_info.conn_state = 2; /* ASSOC */
       g_pending_auth_ok = 1;
@@ -1083,6 +1100,7 @@ static void wifi_parse_rx_mpdu(const uint8_t *payload, uint32_t payload_len) {
   if (ftype == 0x0010U && mpdu_len >= 30U && g_wifi_info.conn_state == 2 &&
       memcmp(frame + 16, g_wifi_info.conn_bssid, 6) == 0) {
     uint16_t status = (uint16_t)frame[26] | ((uint16_t)frame[27] << 8);
+    klog_printf("[WIFI] ASSOC_RX status=%u\n", status);
     if (status == 0U) {
       g_wifi_info.conn_aid =
           ((uint16_t)frame[28] | ((uint16_t)frame[29] << 8)) & 0x3FFFU;
@@ -1209,9 +1227,13 @@ void wifi_poll(void) {
     iwl_write32(IWL_CSR_INT, intr);
     if (intr & (1U << 25)) {
       g_wifi_info.scan_err = -4; /* SW_ERR */
+      klog_printf("[WIFI] CSR_INT SW_ERR=0x%x stage=%s\n", intr,
+                  g_wifi_info.conn_diag);
       wifi_capture_fw_err_tables();
     } else if (intr & (1U << 29)) {
       g_wifi_info.scan_err = -5; /* HW_ERR */
+      klog_printf("[WIFI] CSR_INT HW_ERR=0x%x stage=%s\n", intr,
+                  g_wifi_info.conn_diag);
       wifi_capture_fw_err_tables();
     }
   }
@@ -1234,6 +1256,11 @@ void wifi_poll(void) {
         uint32_t payload_len = (pkt_len > hdr_sz) ? (pkt_len - hdr_sz) : 0U;
 
         g_wifi_info.rx_pkt_cnt++;
+        if (!(hdr->group_id == IWL_CMD_GROUP_LEGACY &&
+              hdr->cmd == IWL_CMD_REPLY_RX_MPDU)) {
+          klog_printf("[WIFI] RX grp=0x%x cmd=0x%x seq=0x%x len=%u\n",
+                      hdr->group_id, hdr->cmd, hdr->sequence, payload_len);
+        }
         if (hdr->group_id == IWL_CMD_GROUP_LEGACY &&
             hdr->cmd == IWL_CMD_MVM_ALIVE) {
           g_wifi_info.alive_rx_ok = 1;
@@ -1254,6 +1281,7 @@ void wifi_poll(void) {
           if (payload_len >= 16U) {
             uint32_t st = *(const uint32_t *)(payload + 4U);
             uint32_t start = *(const uint32_t *)(payload + 8U);
+            klog_printf("[WIFI] SESS_PROT_NOTIF st=%u start=%u\n", st, start);
             if (st != 0U && start != 0U)
               g_session_prot_started = 1;
           }
@@ -1273,6 +1301,8 @@ void wifi_poll(void) {
         }
         if (g_wait_cmd_active && hdr->group_id == g_wait_group &&
             hdr->cmd == g_wait_cmd && hdr->sequence == g_wait_seq) {
+          g_wait_rx_len = payload_len;
+          g_wait_status = (payload_len >= 4U) ? *(const uint32_t *)payload : 0U;
           if (g_wait_resp_buf && g_wait_max_resp > 0 && payload_len > 0) {
             uint32_t cp =
                 payload_len < g_wait_max_resp ? payload_len : g_wait_max_resp;
@@ -1460,6 +1490,8 @@ int wifi_send_cmd_sync_ver(uint8_t group_id, uint8_t cmd_id, uint8_t version,
   g_wait_resp_len = resp_len;
   g_wait_max_resp = max_resp;
   g_wait_cmd_done = 0;
+  g_wait_status = 0;
+  g_wait_rx_len = 0;
   g_wait_cmd_active = 1;
 
   g_mtr_wr_idx = (uint16_t)((g_mtr_wr_idx + 1U) & (IWL_MTR_RING_SIZE - 1U));
@@ -1470,12 +1502,16 @@ int wifi_send_cmd_sync_ver(uint8_t group_id, uint8_t cmd_id, uint8_t version,
     wifi_poll();
     if (g_wait_cmd_done) {
       g_wait_cmd_active = 0;
+      klog_printf("[WIFI] HCMD 0x%x.0x%x v%u len=%u -> ok rlen=%u st=0x%x\n",
+                  group_id, cmd_id, eff_ver, len, g_wait_rx_len, g_wait_status);
       return 0;
     }
     for (volatile int d = 0; d < 2000; d++)
       __asm__ volatile("pause");
   }
   g_wait_cmd_active = 0;
+  klog_printf("[WIFI] HCMD 0x%x.0x%x v%u len=%u -> TIMEOUT\n",
+              group_id, cmd_id, eff_ver, len);
   return -1;
 }
 
@@ -2111,6 +2147,9 @@ static int wifi_alloc_txq(wifi_txq_t *q, uint32_t sta_mask, uint8_t tid) {
   int cmd_rc = wifi_send_cmd_sync_ver(
       IWL_CMD_GROUP_DATA_PATH, IWL_CMD_SCD_QUEUE_CFG, 3, &scd, sizeof(scd),
       (uint8_t *)&rsp, &rlen, sizeof(rsp));
+  klog_printf("[WIFI] TXQ_ALLOC sta=0x%x tid=%u rc=%d rlen=%u qid=%u wp=%u fl=0x%x\n",
+              sta_mask, tid, cmd_rc, rlen, rsp.queue_number, rsp.write_pointer,
+              rsp.flags);
   if (cmd_rc != 0)
     return -13;
   if (rlen < sizeof(rsp))
@@ -2242,6 +2281,9 @@ static int wifi_send_tx_frame_opt(uint8_t sta_id, const uint8_t *frame,
       ((uint32_t)tfd->tbs[2].tb_len << 16) | ((uint32_t)tfd->num_tbs << 24);
   g_wifi_info.dbg_tx_info2 =
       (uint32_t)q->bc_tbl[slot] | ((uint32_t)tx->flags << 16);
+
+  klog_printf("[WIFI] TX_FRAME sta=%u qid=%u slot=%u len=%u pad=%u fl=0x%x off=0x%x\n",
+              sta_id, q->qid, slot, len, pad2, tx->flags, tx->offload_assist);
 
   q->wr_idx = (uint16_t)((slot + 1U) & 127U);
   iwl_write32(IWL_HBUS_TARG_WRPTR,
@@ -2392,6 +2434,24 @@ int wifi_connect(const char *ssid, const char *password) {
   }
   g_phy_ctx_added = 1;
 
+  /* Linux mvm/phy-ctxt.c:155-194 -> RLC_CONFIG_CMD (0x05/0x08, ver 2) */
+  struct {
+    uint32_t phy_id;
+    uint32_t rx_chain_info;
+    uint32_t rlc_reserved;
+    uint32_t chain_a_sad_mode;
+    uint32_t chain_b_sad_mode;
+    uint32_t sad_mac_id;
+    uint32_t sad_reserved;
+    uint8_t flags;
+    uint8_t reserved[3];
+  } __attribute__((packed)) rlc;
+  memset(&rlc, 0, sizeof(rlc));
+  rlc.phy_id = 0U;
+  rlc.rx_chain_info = 0x2806U; /* valid=0x3<<1 | cnt=2<<10 | mimo_cnt=2<<12 */
+  wifi_send_cmd_sync_ver(IWL_CMD_GROUP_DATA_PATH, IWL_CMD_RLC_CONFIG, 2,
+                         &rlc, sizeof(rlc), 0, 0, 0);
+
   /* 2. LINK_CONFIG_CMD (0x03/0x09, ver 2) MODIFY: bind phy_id=0 + RATES_INFO |
    * QOS_PARAMS (0x0A), then ACTIVE (0x01) */
   strncpy(g_wifi_info.conn_diag, "LINK_RATE", 47);
@@ -2521,7 +2581,7 @@ int wifi_connect(const char *ssid, const char *password) {
   sp.id_and_color = 0U;
   sp.action = 1U;  /* ADD */
   sp.conf_id = 0U; /* SESSION_PROTECT_CONF_ASSOC */
-  sp.duration_tu = 500U;
+  sp.duration_tu = 4000U;
   sp.repetition_count = 1U;
   sp.interval = 0U;
   int sp_rc =

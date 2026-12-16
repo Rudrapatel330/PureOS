@@ -503,6 +503,8 @@ void desktop_process_messages(void) {
       capture_screenshot();
     }
   }
+  extern void winmgr_process_pending_clipboard(void);
+  winmgr_process_pending_clipboard();
 }
 
 void xhci_background_task(void) {
@@ -657,13 +659,18 @@ void desktop_task() {
     }
 
     {
-      /* Poll AX201 RX ring in real time while a Wi-Fi scan is active */
+      /* Poll AX201 RX ring in real time during scan, connect, and active link */
       const wifi_pci_info_t *wv = wifi_get_pci_info();
-      if (wv && wv->fw_alive && wv->scan_running) {
+      if (wv && wv->fw_alive && (wv->scan_running || wv->conn_state >= 1)) {
         int prev_aps = wv->ap_count;
         int prev_done = wv->scan_done;
+        int prev_state = wv->conn_state;
+        char prev_diag[48];
+        strncpy(prev_diag, wv->conn_diag, 47);
+        prev_diag[47] = '\0';
         wifi_poll();
-        if (wv->ap_count != prev_aps || wv->scan_done != prev_done || !wv->scan_running) {
+        if (wv->ap_count != prev_aps || wv->scan_done != prev_done || !wv->scan_running ||
+            wv->conn_state != prev_state || strcmp(wv->conn_diag, prev_diag) != 0) {
           for (int wi = 0; wi < window_count; wi++) {
             if (windows[wi].id != 0 && strcmp(windows[wi].title, "Settings") == 0) {
               windows[wi].needs_redraw = 1;

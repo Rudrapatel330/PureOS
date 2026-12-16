@@ -772,6 +772,7 @@ void explorer_refresh(window_t *win) {
 
   // If path changed during handling, trigger refresh for new destination
   if (strcmp(app->explorer_path, current_expected_path) != 0) {
+    app->is_refreshing = 0;
     explorer_refresh(win);
   }
 }
@@ -807,21 +808,22 @@ void explorer_update(window_t *win) {
   int batch = 2;
   for (int b = 0; b < batch && app->mtp_async_index < app->mtp_async_total; b++) {
     int i = app->mtp_async_index;
-    if (i >= EXPLORER_MAX_ITEMS)
+    int out_idx = app->dir_cache[slot].count;
+    if (out_idx >= EXPLORER_MAX_ITEMS)
       break;
 
     uint32_t handle = app->mtp_async_handles[i];
     mtp_object_entry_t entry;
     if (mtp_fetch_single_object_info(handle, app->mtp_async_storage_id, &entry) == 0) {
-      strncpy(app->dir_cache[slot].files[i].name, entry.name, 31);
-      app->dir_cache[slot].files[i].name[31] = 0;
-      app->dir_cache[slot].files[i].size = (int)entry.size_bytes;
-      app->dir_cache[slot].files[i].is_dir = entry.is_dir;
-      app->dir_cache[slot].files[i].is_symlink = 0;
-      app->dir_cache[slot].phone_handles[i] = entry.handle;
-      strncpy(app->dir_cache[slot].full_names[i], entry.name, 63);
-      app->dir_cache[slot].full_names[i][63] = 0;
-      app->dir_cache[slot].count = i + 1;
+      strncpy(app->dir_cache[slot].files[out_idx].name, entry.name, 31);
+      app->dir_cache[slot].files[out_idx].name[31] = 0;
+      app->dir_cache[slot].files[out_idx].size = (int)entry.size_bytes;
+      app->dir_cache[slot].files[out_idx].is_dir = entry.is_dir;
+      app->dir_cache[slot].files[out_idx].is_symlink = 0;
+      app->dir_cache[slot].phone_handles[out_idx] = entry.handle;
+      strncpy(app->dir_cache[slot].full_names[out_idx], entry.name, 63);
+      app->dir_cache[slot].full_names[out_idx][63] = 0;
+      app->dir_cache[slot].count = out_idx + 1;
       app->dir_cache[slot].valid = 1;
     }
     app->mtp_async_index++;
@@ -2190,6 +2192,8 @@ static void explorer_on_paste(void *w, const char *path) {
         } else {
           strcpy(msg, "Copy completed!");
         }
+      } else {
+        strcpy(msg, "Phone transfer failed!");
       }
     }
   } else {
@@ -2356,6 +2360,8 @@ static void explorer_on_drop(void *w, const char *source_path, const char *name,
         } else {
           strcpy(msg, "Copied successfully!");
         }
+      } else {
+        strcpy(msg, "Phone transfer failed!");
       }
     }
   } else {
@@ -3073,6 +3079,11 @@ void explorer_open_phone(void) {
 }
 
 void explorer_on_phone_hotplug(int connected) {
+  static int g_hotplug_busy = 0;
+  if (g_hotplug_busy)
+    return;
+  g_hotplug_busy = 1;
+
   extern int window_count;
   extern int window_z_order[];
   extern window_t windows[];
@@ -3083,7 +3094,7 @@ void explorer_on_phone_hotplug(int connected) {
     if (idx >= 0 && idx < 32 && windows[idx].id != 0 && windows[idx].app_type == 5 && windows[idx].user_data) {
       window_t *w = &windows[idx];
       explorer_app_t *app = (explorer_app_t *)w->user_data;
-      if (app) {
+      if (app && app->win == w && !app->is_refreshing) {
         if (app->mtp_async_handles) {
           kfree(app->mtp_async_handles);
           app->mtp_async_handles = NULL;
@@ -3111,5 +3122,6 @@ void explorer_on_phone_hotplug(int connected) {
       }
     }
   }
+  g_hotplug_busy = 0;
 }
 

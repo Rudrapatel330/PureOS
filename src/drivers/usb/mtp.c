@@ -248,6 +248,8 @@ void mtp_poll_hotplug(void) {
     } else if (res == -1) {
         print_serial("MTP HOTPLUG: Phone disconnected!\n");
         g_mtp_session_active = 0;
+        g_mtp_active_storage = 0;
+        g_mtp_busy = 0;
         extern void notification_show(const char *title, const char *subtitle, const char *action_hint, int action_type);
         notification_show("Phone Disconnected", "USB Device Unplugged", "", 0);
 
@@ -407,8 +409,12 @@ int mtp_fetch_handles(uint32_t parent_handle, uint32_t **out_handles, int *out_c
     mtp_send_cmd(MTP_OP_GET_OBJECT_HANDLES, 3, st_id, 0, p_handle);
     int r = mtp_read_full_data_timeout(g_mtp_data_buf, sizeof(g_mtp_data_buf), 20000);
     uint32_t count = 0;
-    if (r >= (int)(sizeof(mtp_header_t) + 4)) {
+    uint32_t max_in_buf = 0;
+    if (r >= (int)(sizeof(mtp_header_t) + 4) &&
+        ((mtp_header_t *)g_mtp_data_buf)->container_type == MTP_CONTAINER_DATA) {
         count = *(uint32_t *)(g_mtp_data_buf + sizeof(mtp_header_t));
+        max_in_buf = (uint32_t)(r - (int)sizeof(mtp_header_t) - 4) / 4U;
+        if (count > max_in_buf) count = max_in_buf;
     }
     mtp_read_response(NULL);
 
@@ -417,8 +423,11 @@ int mtp_fetch_handles(uint32_t parent_handle, uint32_t **out_handles, int *out_c
         print_serial("MTP: Trying fallback root parent=0x0...\n");
         mtp_send_cmd(MTP_OP_GET_OBJECT_HANDLES, 3, st_id, 0, 0);
         r = mtp_read_full_data_timeout(g_mtp_data_buf, sizeof(g_mtp_data_buf), 20000);
-        if (r >= (int)(sizeof(mtp_header_t) + 4)) {
+        if (r >= (int)(sizeof(mtp_header_t) + 4) &&
+            ((mtp_header_t *)g_mtp_data_buf)->container_type == MTP_CONTAINER_DATA) {
             count = *(uint32_t *)(g_mtp_data_buf + sizeof(mtp_header_t));
+            max_in_buf = (uint32_t)(r - (int)sizeof(mtp_header_t) - 4) / 4U;
+            if (count > max_in_buf) count = max_in_buf;
         }
         mtp_read_response(NULL);
     }
@@ -428,8 +437,11 @@ int mtp_fetch_handles(uint32_t parent_handle, uint32_t **out_handles, int *out_c
         print_serial("MTP: Subfolder returned 0 with st_id, trying storage 0xFFFFFFFF...\n");
         mtp_send_cmd(MTP_OP_GET_OBJECT_HANDLES, 3, 0xFFFFFFFF, 0, p_handle);
         r = mtp_read_full_data_timeout(g_mtp_data_buf, sizeof(g_mtp_data_buf), 20000);
-        if (r >= (int)(sizeof(mtp_header_t) + 4)) {
+        if (r >= (int)(sizeof(mtp_header_t) + 4) &&
+            ((mtp_header_t *)g_mtp_data_buf)->container_type == MTP_CONTAINER_DATA) {
             count = *(uint32_t *)(g_mtp_data_buf + sizeof(mtp_header_t));
+            max_in_buf = (uint32_t)(r - (int)sizeof(mtp_header_t) - 4) / 4U;
+            if (count > max_in_buf) count = max_in_buf;
         }
         mtp_read_response(NULL);
     }
@@ -655,27 +667,79 @@ int mtp_pull_file(uint32_t object_handle, const char *local_dest_path) {
     return total_received;
 }
 
+static uint32_t mtp_find_writable_root_folder(uint32_t st_id) {
+    mtp_send_cmd(MTP_OP_GET_OBJECT_HANDLES, 3, st_id, 0, 0xFFFFFFFF);
+    int r = mtp_read_full_data_timeout(g_mtp_data_buf, sizeof(g_mtp_data_buf), 5000);
+    uint32_t count = 0;
+    uint32_t root_handles[32];
+    if (r >= (int)(sizeof(mtp_header_t) + 4) &&
+        ((mtp_header_t *)g_mtp_data_buf)->container_type == MTP_CONTAINER_DATA) {
+        count = *(uint32_t *)(g_mtp_data_buf + sizeof(mtp_header_t));
+        uint32_t max_in_buf = (uint32_t)(r - (int)sizeof(mtp_header_t) - 4) / 4U;
+        if (count > max_in_buf) count = max_in_buf;
+        if (count > 32U) count = 32U;
+        uint32_t *hptr = (uint32_t *)(g_mtp_data_buf + sizeof(mtp_header_t) + 4);
+        for (uint32_t i = 0; i < count; i++) root_handles[i] = hptr[i];
+    }
+    mtp_read_response(NULL);
+
+    uint32_t first_dir = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        mtp_send_cmd(MTP_OP_GET_OBJECT_INFO, 1, root_handles[i], 0, 0);
+        int ir = mtp_read_full_data_timeout(g_mtp_data_buf, sizeof(g_mtp_data_buf), 1000);
+        char name[64];
+        name[0] = 0;
+        int is_dir = 0;
+        if (ir > (int)(sizeof(mtp_header_t) + 53)) {
+            uint8_t *obj = g_mtp_data_buf + sizeof(mtp_header_t);
+            is_dir = (*(uint16_t *)(obj + 4) == MTP_FORMAT_ASSOCIATION);
+            const uint8_t *str_ptr = obj + 52;
+            mtp_decode_string(&str_ptr, name, sizeof(name));
+        }
+        mtp_read_response(NULL);
+        if (is_dir) {
+            if (first_dir == 0) first_dir = root_handles[i];
+            if (strcasecmp(name, "Download") == 0 || strcasecmp(name, "Downloads") == 0 ||
+                strcasecmp(name, "Documents") == 0) {
+                return root_handles[i];
+            }
+        }
+    }
+    return first_dir;
+}
+
 int mtp_push_file(const char *local_src_path, uint32_t parent_handle, const char *phone_filename) {
-    if (!g_mtp_session_active && mtp_open_session() != 0) return -1;
-    if (g_mtp_active_storage == 0 && mtp_get_storage_id(NULL, NULL, 0) != 0) return -1;
+    if (!local_src_path || !local_src_path[0]) return -1;
+    if (g_mtp_busy) return -16;
+    g_mtp_busy = 1;
+
+    if (!g_mtp_session_active && mtp_open_session() != 0) { g_mtp_busy = 0; return -1; }
+    if (g_mtp_active_storage == 0 && mtp_get_storage_id(NULL, NULL, 0) != 0) { g_mtp_busy = 0; return -1; }
 
     extern int vfs_open(const char *path, int flags);
     int fd = vfs_open(local_src_path, 0); // 0 = O_RDONLY
+    if (fd < 0 && local_src_path[0] == '/') {
+        fd = vfs_open(local_src_path + 1, 0);
+    }
     if (fd < 0) {
         print_serial("MTP push: vfs_open failed for ");
         print_serial(local_src_path);
         print_serial("\n");
+        g_mtp_busy = 0;
         return -2;
     }
 
     vfs_stat_t st;
-    if (vfs_stat(local_src_path, &st) != 0) {
+    memset(&st, 0, sizeof(st));
+    if (vfs_stat(local_src_path, &st) != 0 &&
+        !(local_src_path[0] == '/' && vfs_stat(local_src_path + 1, &st) == 0)) {
         vfs_close(fd);
+        g_mtp_busy = 0;
         return -3;
     }
     uint32_t fsize = st.st_size;
     if (fsize == 0) fsize = st.size;
-    uint32_t p_handle = parent_handle; // 0 for root
+    uint32_t p_handle = (parent_handle == 0) ? 0xFFFFFFFF : parent_handle;
 
     const char *fn = phone_filename ? phone_filename : local_src_path;
     const char *last_s = fn;
@@ -692,44 +756,75 @@ int mtp_push_file(const char *local_src_path, uint32_t parent_handle, const char
     k_itoa_hex(p_handle, dbg); print_serial(dbg);
     print_serial("\n");
 
-    memset(g_mtp_data_buf, 0, 512);
-    mtp_header_t *hdr = (mtp_header_t *)g_mtp_data_buf;
-    uint8_t *obj = g_mtp_data_buf + sizeof(mtp_header_t);
-
-    *(uint32_t *)(obj + 0) = g_mtp_active_storage;
-    *(uint16_t *)(obj + 4) = MTP_FORMAT_UNDEFINED;
-    *(uint32_t *)(obj + 8) = fsize;
-    *(uint32_t *)(obj + 38) = p_handle;
-
-    int fn_len = strlen(fn);
-    uint8_t *fn_ptr = obj + 52;
-    *fn_ptr++ = fn_len + 1;
-    for (int i = 0; i < fn_len; i++) {
-        *fn_ptr++ = (uint8_t)fn[i];
-        *fn_ptr++ = 0;
-    }
-    *fn_ptr++ = 0;
-    *fn_ptr++ = 0;
-
-    uint32_t dataset_len = (uint32_t)(fn_ptr - obj);
-    hdr->length = sizeof(mtp_header_t) + dataset_len;
-    hdr->container_type = MTP_CONTAINER_DATA;
-    hdr->code = MTP_OP_SEND_OBJECT_INFO;
-
-    mtp_send_cmd(MTP_OP_SEND_OBJECT_INFO, 2, g_mtp_active_storage, p_handle, 0);
-    hdr->transaction_id = g_mtp_tx_id;
-    xhci_mtp_write(g_mtp_data_buf, hdr->length);
-
     uint16_t code = 0;
-    if (mtp_read_response(&code) != 0) {
+    int info_ok = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        memset(g_mtp_data_buf, 0, 512);
+        mtp_header_t *hdr = (mtp_header_t *)g_mtp_data_buf;
+        uint8_t *obj = g_mtp_data_buf + sizeof(mtp_header_t);
+
+        *(uint32_t *)(obj + 0) = g_mtp_active_storage;
+        *(uint16_t *)(obj + 4) = MTP_FORMAT_UNDEFINED;
+        *(uint32_t *)(obj + 8) = fsize;
+        *(uint32_t *)(obj + 38) = p_handle;
+
+        int fn_len = strlen(fn);
+        if (fn_len > 100) fn_len = 100;
+        uint8_t *fn_ptr = obj + 52;
+        *fn_ptr++ = fn_len + 1;
+        for (int i = 0; i < fn_len; i++) {
+            *fn_ptr++ = (uint8_t)fn[i];
+            *fn_ptr++ = 0;
+        }
+        *fn_ptr++ = 0;
+        *fn_ptr++ = 0;
+        /* ISO 15740 ObjectInfo trailing empty strings: DateCreated, DateModified, Keywords */
+        *fn_ptr++ = 0;
+        *fn_ptr++ = 0;
+        *fn_ptr++ = 0;
+
+        uint32_t dataset_len = (uint32_t)(fn_ptr - obj);
+        hdr->length = sizeof(mtp_header_t) + dataset_len;
+        hdr->container_type = MTP_CONTAINER_DATA;
+        hdr->code = MTP_OP_SEND_OBJECT_INFO;
+
+        mtp_send_cmd(MTP_OP_SEND_OBJECT_INFO, 2, g_mtp_active_storage, p_handle, 0);
+        hdr->transaction_id = g_mtp_tx_id;
+        xhci_mtp_write(g_mtp_data_buf, hdr->length);
+
+        code = 0;
+        if (mtp_read_response(&code) == 0) {
+            info_ok = 1;
+            break;
+        }
+        if (parent_handle == 0 && attempt == 0) {
+            /* Android root forbids creating files at 0xFFFFFFFF: redirect to Download/Documents */
+            uint32_t dl = mtp_find_writable_root_folder(g_mtp_active_storage);
+            if (dl != 0) {
+                p_handle = dl;
+                continue;
+            }
+            p_handle = 0;
+            continue;
+        }
+        if (parent_handle == 0 && attempt == 1 && p_handle != 0) {
+            p_handle = 0;
+            continue;
+        }
+        break;
+    }
+
+    if (!info_ok) {
         print_serial("MTP: SendObjectInfo rejected, code=0x");
         k_itoa_hex(code, dbg); print_serial(dbg); print_serial("\n");
         vfs_close(fd);
+        g_mtp_busy = 0;
         return -4;
     }
 
     mtp_send_cmd(MTP_OP_SEND_OBJECT, 0, 0, 0, 0);
 
+    mtp_header_t *hdr = (mtp_header_t *)g_mtp_data_buf;
     hdr->length = sizeof(mtp_header_t) + fsize;
     hdr->container_type = MTP_CONTAINER_DATA;
     hdr->code = MTP_OP_SEND_OBJECT;
@@ -749,7 +844,14 @@ int mtp_push_file(const char *local_src_path, uint32_t parent_handle, const char
         remaining -= chunk;
     }
     vfs_close(fd);
-    mtp_read_response(NULL);
+    uint16_t send_code = 0;
+    int send_res = mtp_read_response(&send_code);
+    g_mtp_busy = 0;
+    if (send_res != 0) {
+        print_serial("MTP: SendObject failed, code=0x");
+        k_itoa_hex(send_code, dbg); print_serial(dbg); print_serial("\n");
+        return -5;
+    }
     print_serial("MTP: Push file complete!\n");
     return (int)fsize;
 }

@@ -1438,7 +1438,10 @@ pub unsafe extern "C" fn rust_xhci_rescan() -> u32 {
         return 0;
     }
 
-    // Already have an MTP device?
+    // Re-sync hotplug state first in case the previous MTP phone was unplugged
+    let _ = rust_xhci_poll_hotplug();
+
+    // Already have a live MTP device?
     if core::ptr::read_volatile(&raw const XHCI_MTP_SLOT) != 0 {
         print_serial(b"RUST xHCI rescan: MTP already connected\n\0".as_ptr());
         return 1;
@@ -1449,8 +1452,8 @@ pub unsafe extern "C" fn rust_xhci_rescan() -> u32 {
     // Power ports again in case new device needs it
     power_ports_once();
 
-    // Wait a bit for port to settle
-    wait_ticks(50);
+    // Wait for phone USB PHY to settle after mode switch / plug-in
+    wait_ticks(40);
 
     // Scan ports
     let mut connected_mask = 0u32;
@@ -1487,6 +1490,9 @@ pub unsafe extern "C" fn rust_xhci_rescan() -> u32 {
                 }
             }
             if !already_known {
+                if p <= 32 {
+                    XHCI_PROBED_PORTS &= !(1u32 << (p - 1));
+                }
                 print_serial(b"RUST xHCI rescan: New device on port \0".as_ptr());
                 print_serial(format_num(p as usize, &mut buf).as_ptr());
                 print_serial(b"\n\0".as_ptr());
@@ -1671,6 +1677,7 @@ unsafe fn configure_usb_device(dev_idx: usize, allow_mtp_vendor: bool, emit_boot
     let mut mouse_is_boot: bool = false;
 
     let mut cur_is_mtp = false;
+    let mut found_ptp_mtp = false;
     let mut found_mtp_in = false;
     let mut found_mtp_out = false;
     let mut mtp_in_addr: u8 = 0;
@@ -1729,10 +1736,17 @@ unsafe fn configure_usb_device(dev_idx: usize, allow_mtp_vendor: bool, emit_boot
                 }
             }
 
-            cur_is_mtp = (iface_class == 6 && iface_subclass == 1 && iface_protocol == 1)
-                      || (iface_class == 6 && iface_subclass == 1 && iface_protocol == 0)
-                      || (allow_mtp_vendor && ((iface_class == 0xFF && iface_subclass == 0xFF)
-                                            || (iface_class == 0xEF && iface_subclass == 0x02 && iface_protocol == 0x01)));
+            let is_ptp_class = (iface_class == 6 && iface_subclass == 1 && iface_protocol == 1)
+                            || (iface_class == 6 && iface_subclass == 1 && iface_protocol == 0);
+            let is_vendor_mtp = allow_mtp_vendor && ((iface_class == 0xFF && iface_subclass == 0xFF && iface_protocol == 0x00)
+                                                  || (iface_class == 0xEF && iface_subclass == 0x02 && iface_protocol == 0x01));
+            cur_is_mtp = is_ptp_class || (!found_ptp_mtp && is_vendor_mtp);
+            if is_ptp_class && !found_ptp_mtp {
+                // Standard PTP/MTP (6/1/1) supersedes any earlier vendor fallback interface
+                found_ptp_mtp = true;
+                found_mtp_in = false;
+                found_mtp_out = false;
+            }
             if cur_is_mtp && !(found_mtp_in && found_mtp_out) {
                 print_serial(b"RUST xHCI: *** MOBILE PHONE / MTP INTERFACE FOUND! ***\n\0".as_ptr());
                 if emit_bootlog {
@@ -2469,16 +2483,14 @@ pub unsafe fn xhci_mtp_write(data: *const u8, len: u32) -> i32 {
     ring_doorbell(slot, out_dci);
 
     let t_start = now_ticks();
+    let tsc_w = rdtsc();
     while core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DONE) == 0 {
         kernel_heartbeat();
-        if ticks_elapsed_since(t_start) >= 5 {
-            // Bulk OUT TRB is queued and doorbell rung.
-            // On Windows WinUSB, Bulk OUT completion is delivered when
-            // the subsequent Bulk IN transfer is submitted.
-            break;
-        }
         rust_xhci_handle_irq(core::ptr::null());
         if core::ptr::read_volatile(&raw const XHCI_MTP_OUT_DONE) != 0 {
+            break;
+        }
+        if ticks_elapsed_since(t_start) >= 125 || tsc_ms_elapsed(tsc_w) >= 500 {
             break;
         }
         wait_ticks(1);
@@ -2557,11 +2569,9 @@ pub unsafe fn xhci_mtp_read_timeout(buffer: *mut u8, max_len: u32, timeout_ms: u
         if ticks_elapsed_since(t_start) >= max_ticks {
             return -2;
         }
-        // Process UI events every 4th iteration to keep the interface responsive
-        poll_counter += 1;
-        if poll_counter & 3 == 0 {
-            kernel_poll_events();
-        }
+        // Do not call kernel_poll_events() here: it runs desktop_process_messages(),
+        // which re-entrantly triggers Explorer UI/hotplug callbacks mid-MTP transfer.
+        let _ = poll_counter;
         wait_ticks(1);
     }
 
